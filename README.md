@@ -53,6 +53,22 @@ Several pages are processed at once (`[run]` in the config). Runs can be interru
 
 Each run ends with a report: how many tabs were done, unreachable or failed (by cause), languages and domains, the model's token use, speed and cost, Ollama's memory and GPU use, the tags, and warnings about problems it noticed, such as a thinking model or pages cut short.
 
+### Server
+
+`tabkeeper serve` runs a server on this computer that archives the pages a browser extension sends it. A page can come with its HTML as the browser has it, so pages behind a login, and text that JavaScript writes after the page loads, are archived too; a page sent without HTML is fetched. tabkeeper then does what `import` does: it extracts the text, cuts it to `max_input_chars`, and writes the summary, tags and note.
+
+```sh
+./target/release/tabkeeper serve --model qwen3:4b
+# Listening on http://127.0.0.1:7343 for the tabkeeper browser extension.
+# Token for the extension's settings: 3f9c…
+```
+
+The server only listens on 127.0.0.1 and refuses requests without the token, which is kept in `tabkeeper-out/server-token`: web pages in the browser can reach a local server too, but they can't know the token. Each request needs the header `Authorization: Bearer <token>`: `POST /api/pages` with `{"pages": [{"url": ..., "title": ..., "html": ...}]}` (`title` and `html` optional), and `GET /api/status`.
+
+Pages are processed as they arrive, and their notes appear in `tabkeeper-out/notes/` as with `import`. The browser's copy of a page is kept in `tabkeeper-out/captures/` until the page is done. If a page failed or was unreachable before, sending it again with its HTML tries it again with that copy.
+
+The server doesn't review the tags: run `tabkeeper revise-tags` for that, as after an import with `--tags-later`. Run `revise-tags` and `import` on the same archive while the server is idle or stopped, since they change the pages it works on.
+
 ### Tag review
 
 At the end of each import, tabkeeper reviews the tags with the whole archive in view. While pages are processed, each gets a few tags of its own, starting with its broad topic (`bread`, `investing`, `japan`); the model sees only the page, not the existing tags. The review then builds one vocabulary for all pages and retags every page from it:
