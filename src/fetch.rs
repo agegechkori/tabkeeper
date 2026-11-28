@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -147,54 +148,103 @@ impl Fetcher for HttpFetcher {
 /// later imports read it from there instead of the web, for experiments.
 pub const PAGE_CACHE_VAR: &str = "TABKEEPER_PAGE_CACHE";
 
+/// The file that keeps `url`'s page in a folder of pages: the page cache, or
+/// the pages the browser extension sent (see `server`).
+fn saved_path(dir: &Path, url: &str) -> PathBuf {
+    // FNV-1a: the same file name for a URL on every build.
+    let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    dir.join(format!("{hash:016x}.json"))
+}
+
+/// The page kept in `dir` for `url`, if there is one.
+pub fn read_saved(dir: &Path, url: &str) -> Option<FetchedPage> {
+    read_saved_file(&saved_path(dir, url))
+        .filter(|(saved_url, _)| saved_url == url)
+        .map(|(_, page)| page)
+}
+
+/// A kept page's URL and page.
+pub fn read_saved_file(path: &Path) -> Option<(String, FetchedPage)> {
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let url = saved["url"].as_str()?.to_string();
+    let page = FetchedPage {
+        final_url: saved["final_url"].as_str().unwrap_or(&url).to_string(),
+        html: saved["html"].as_str().unwrap_or_default().to_string(),
+    };
+    Some((url, page))
+}
+
+/// Keeps `page` in `dir` as `url`'s page. It's written to a temporary file
+/// first, then renamed, so a reader never sees half of it.
+pub fn write_saved(dir: &Path, url: &str, page: &FetchedPage) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = saved_path(dir, url);
+    let partial = path.with_extension("partial");
+    let saved = serde_json::json!({"url": url, "final_url": page.final_url, "html": page.html});
+    std::fs::write(&partial, saved.to_string())?;
+    std::fs::rename(&partial, &path)
+}
+
+/// Cuts a page the browser sent to the size a fetched page is cut to.
+pub fn cut_html(html: &mut String) {
+    if html.len() > MAX_HTML_BYTES {
+        let mut end = MAX_HTML_BYTES;
+        while !html.is_char_boundary(end) {
+            end -= 1;
+        }
+        html.truncate(end);
+    }
+}
+
 /// Serves pages from a cache directory, if one is given, fetching and keeping
 /// the ones it doesn't have yet. Failed fetches aren't kept.
 pub struct CachedFetcher<F> {
     inner: F,
-    dir: Option<std::path::PathBuf>,
+    dir: Option<PathBuf>,
 }
 
 impl<F: Fetcher> CachedFetcher<F> {
-    pub fn new(inner: F, dir: Option<std::path::PathBuf>) -> Self {
+    pub fn new(inner: F, dir: Option<PathBuf>) -> Self {
         Self { inner, dir }
-    }
-
-    fn path(&self, url: &str) -> Option<std::path::PathBuf> {
-        // FNV-1a: the same file name for a URL on every build.
-        let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-        });
-        Some(self.dir.as_ref()?.join(format!("{hash:016x}.json")))
-    }
-
-    fn read(&self, url: &str) -> Option<FetchedPage> {
-        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(self.path(url)?).ok()?).ok()?;
-        (saved["url"] == url).then(|| FetchedPage {
-            final_url: saved["final_url"].as_str().unwrap_or(url).to_string(),
-            html: saved["html"].as_str().unwrap_or_default().to_string(),
-        })
-    }
-
-    fn write(&self, url: &str, page: &FetchedPage) {
-        let (Some(dir), Some(path)) = (&self.dir, self.path(url)) else {
-            return;
-        };
-        let saved = serde_json::json!({"url": url, "final_url": page.final_url, "html": page.html});
-        let written = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(path, saved.to_string()));
-        if let Err(err) = written {
-            eprintln!("Warning: couldn't write to the {PAGE_CACHE_VAR} directory: {err}");
-        }
     }
 }
 
 impl<F: Fetcher> Fetcher for CachedFetcher<F> {
     async fn fetch(&self, url: &str) -> Result<FetchedPage, FetchError> {
-        if let Some(page) = self.read(url) {
+        if let Some(page) = self.dir.as_deref().and_then(|dir| read_saved(dir, url)) {
             return Ok(page);
         }
         let page = self.inner.fetch(url).await?;
-        self.write(url, &page);
+        if let Some(dir) = &self.dir
+            && let Err(err) = write_saved(dir, url, &page)
+        {
+            eprintln!("Warning: couldn't write to the {PAGE_CACHE_VAR} directory: {err}");
+        }
         Ok(page)
+    }
+}
+
+/// Serves the pages the browser extension sent, kept in `dir`, as the
+/// browser had them, and fetches the others.
+pub struct CapturedFetcher<F> {
+    inner: F,
+    dir: PathBuf,
+}
+
+impl<F: Fetcher> CapturedFetcher<F> {
+    pub fn new(inner: F, dir: PathBuf) -> Self {
+        Self { inner, dir }
+    }
+}
+
+impl<F: Fetcher> Fetcher for CapturedFetcher<F> {
+    async fn fetch(&self, url: &str) -> Result<FetchedPage, FetchError> {
+        match read_saved(&self.dir, url) {
+            Some(page) => Ok(page),
+            None => self.inner.fetch(url).await,
+        }
     }
 }
 
@@ -452,6 +502,40 @@ mod tests {
             uncached.fetch("https://a.example").await.is_err(),
             "no directory, no cache"
         );
+    }
+
+    #[tokio::test]
+    async fn pages_the_browser_sent_are_served_as_it_had_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let sent = FetchedPage {
+            final_url: "https://a.example/#top".into(),
+            html: "<title>As the browser had it</title>".into(),
+        };
+        write_saved(dir.path(), "https://a.example/", &sent).unwrap();
+        let fetcher = CapturedFetcher::new(Once(Default::default()), dir.path().to_path_buf());
+        let page = fetcher.fetch("https://a.example/").await.unwrap();
+        assert_eq!(page.html, sent.html);
+        assert_eq!(page.final_url, sent.final_url);
+        let other = fetcher.fetch("https://b.example/").await.unwrap();
+        assert_eq!(
+            other.html, "<title>https://b.example/</title>",
+            "a page not sent is fetched"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "a fetched page isn't kept, and no partial file is left"
+        );
+    }
+
+    #[test]
+    fn a_page_the_browser_sent_is_cut_like_a_fetched_one() {
+        let mut html = "é".repeat(MAX_HTML_BYTES);
+        cut_html(&mut html);
+        assert!(html.len() <= MAX_HTML_BYTES && html.len() > MAX_HTML_BYTES - 2);
+        let mut small = "<p>small</p>".to_string();
+        cut_html(&mut small);
+        assert_eq!(small, "<p>small</p>");
     }
 
     #[test]

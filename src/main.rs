@@ -13,6 +13,7 @@ mod progress;
 mod reconcile;
 mod render;
 mod report;
+mod server;
 mod tags;
 mod tree;
 mod urls;
@@ -104,6 +105,32 @@ enum Command {
         /// Your own top-level categories for the tag tree, overriding tags.taxonomy.
         #[arg(long, value_name = "FILE")]
         taxonomy: Option<PathBuf>,
+    },
+    /// Run a server on this computer for the browser extension. The tabs it
+    /// sends are archived as `import` archives a list, from the browser's
+    /// copy of each page. The tags are reviewed by `tabkeeper revise-tags`.
+    Serve {
+        /// Port to listen on, at 127.0.0.1.
+        #[arg(long, default_value_t = server::DEFAULT_PORT)]
+        port: u16,
+        /// Language for titles and summaries: en, a language code such as de,
+        /// or "original" for each page's own language.
+        #[arg(long, default_value = "en")]
+        lang: LangMode,
+        /// Model to use, overriding the config file.
+        #[arg(long)]
+        model: Option<String>,
+        /// Only archive URLs matching this rule, e.g. domain:github.com. Can
+        /// be repeated. Rules: domain:, glob:, regex:, prefix:.
+        #[arg(long, value_name = "RULE")]
+        allow: Vec<String>,
+        /// Skip URLs matching this rule, e.g. domain:mail.google.com. Can be repeated.
+        #[arg(long, value_name = "RULE")]
+        deny: Vec<String>,
+        /// Summaries now, tags later: archive titles and summaries only, and
+        /// leave the tags to `tabkeeper revise-tags`. Overrides tags.at_import.
+        #[arg(long)]
+        tags_later: bool,
     },
     /// Review the tags: merge duplicates, split ambiguous tags and, with
     /// hierarchical tags, put new tags in the tag tree. You approve the
@@ -360,6 +387,23 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Render => finish(&open_db(&cli.out)?, &cli.out, &config)?,
+        Command::Serve {
+            port,
+            lang,
+            model,
+            allow,
+            deny,
+            tags_later,
+        } => {
+            if let Some(model) = model {
+                config.llm.model = model;
+            }
+            if tags_later {
+                config.tags.at_import = false;
+            }
+            let filter = filter::Filter::new(&config.filter, &allow, &deny)?;
+            server::serve(&cli.out, config, server::ServeOptions { port, lang, filter }).await?;
+        }
         Command::ReviseTags { yes, taxonomy } => {
             if taxonomy.is_some() {
                 config.tags.taxonomy = taxonomy;

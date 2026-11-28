@@ -355,6 +355,16 @@ impl Db {
         Ok(n == 1)
     }
 
+    /// Makes one failed or unreachable page pending again. Returns whether it
+    /// was one.
+    pub fn retry_page(&self, url: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE pages SET status = 'pending', error = NULL, error_kind = NULL
+             WHERE url = ?1 AND status IN ('failed', 'unreachable')",
+            [url],
+        )? == 1)
+    }
+
     /// Makes failed and unreachable pages pending again.
     pub fn retry_failed(&self) -> Result<usize> {
         Ok(self.conn.execute(
