@@ -2,7 +2,7 @@
 
 Declare tab bankruptcy without losing anything. tabkeeper reads every open tab in your browsers, asks an LLM (cloud or local) to summarize and tag each page, and writes one Markdown note per tab, with hierarchical hashtags that stay consistent across thousands of pages.
 
-**Status:** early development. See [docs/PLAN.md](docs/PLAN.md) for the design and roadmap. Reading tabs straight from browsers is not built yet; for now, tabkeeper works from a list of URLs.
+**Status:** early development. See [docs/PLAN.md](docs/PLAN.md) for the design and roadmap. tabkeeper works from a list of URLs, or from your browser through its extension (see [From the browser](#from-the-browser)); reading tabs straight from browsers' session files is not built yet.
 
 ## Usage
 
@@ -53,9 +53,9 @@ Several pages are processed at once (`[run]` in the config). Runs can be interru
 
 Each run ends with a report: how many tabs were done, unreachable or failed (by cause), languages and domains, the model's token use, speed and cost, Ollama's memory and GPU use, the tags, and warnings about problems it noticed, such as a thinking model or pages cut short.
 
-### Server
+### From the browser
 
-`tabkeeper serve` runs a server on this computer that archives the pages a browser extension sends it. A page can come with its HTML as the browser has it, so pages behind a login, and text that JavaScript writes after the page loads, are archived too; a page sent without HTML is fetched. tabkeeper then does what `import` does: it extracts the text, cuts it to `max_input_chars`, and writes the summary, tags and note.
+`tabkeeper serve` runs a server on this computer for the browser extension in [extension/](extension/), which works in Chrome, Edge, Brave and other Chromium browsers, Firefox and Safari. The extension sends the tabs you pick (this tab, the selected tabs, this window or all windows) with each page's HTML as the browser has it, so pages behind a login, and text that JavaScript writes after the page loads, are archived too. tabkeeper then does what `import` does: it extracts the text, cuts it to `max_input_chars`, and writes the summary, tags and note. Tabs the browser hasn't loaded (discarded to save memory, or not restored yet) are sent as URLs, and tabkeeper fetches them.
 
 ```sh
 ./target/release/tabkeeper serve --model qwen3:4b
@@ -63,11 +63,23 @@ Each run ends with a report: how many tabs were done, unreachable or failed (by 
 # Token for the extension's settings: 3f9c…
 ```
 
-The server only listens on 127.0.0.1 and refuses requests without the token, which is kept in `tabkeeper-out/server-token`: web pages in the browser can reach a local server too, but they can't know the token. Each request needs the header `Authorization: Bearer <token>`: `POST /api/pages` with `{"pages": [{"url": ..., "title": ..., "html": ...}]}` (`title` and `html` optional), and `GET /api/status`.
+Build the extension (Node 22 or later):
 
-Pages are processed as they arrive, and their notes appear in `tabkeeper-out/notes/` as with `import`. The browser's copy of a page is kept in `tabkeeper-out/captures/` until the page is done. If a page failed or was unreachable before, sending it again with its HTML tries it again with that copy.
+```sh
+cd extension
+npm install
+npm run build            # Chrome, Edge, Brave: .output/chrome-mv3
+npm run build:firefox    # Firefox: .output/firefox-mv2
+npm run build:safari     # Safari: .output/safari-mv2
+```
 
-The server doesn't review the tags: run `tabkeeper revise-tags` for that, as after an import with `--tags-later`. Run `revise-tags` and `import` on the same archive while the server is idle or stopped, since they change the pages it works on.
+- **Chrome, Edge, Brave and other Chromium browsers:** open `chrome://extensions` (`edge://extensions` in Edge), turn on Developer mode, click "Load unpacked" and pick `extension/.output/chrome-mv3`.
+- **Firefox:** open `about:debugging#/runtime/this-firefox`, click "Load Temporary Add-on…" and pick `extension/.output/firefox-mv2/manifest.json`. It stays until Firefox restarts; a permanent install needs the add-on signed by Mozilla.
+- **Safari:** `xcrun safari-web-extension-converter extension/.output/safari-mv2` makes an Xcode project. Build and run it, then turn the extension on in Safari's settings; an unsigned build needs "Allow unsigned extensions" in the Develop menu first.
+
+Then open the extension's settings and paste the token. The server only listens on 127.0.0.1 and refuses requests without the token, which is kept in `tabkeeper-out/server-token`: web pages in the browser can reach a local server too, but they can't know the token. Pages are processed as they arrive, and their notes appear in `tabkeeper-out/notes/` as with `import`. The browser's copy of a page is kept in `tabkeeper-out/captures/` until the page is done. If a page failed or was unreachable before, sending it from the browser tries it again with the browser's copy.
+
+The server doesn't review the tags: run `tabkeeper revise-tags` for that, as after an import with `--tags-later`. Run `revise-tags` and `import` on the same archive while the server is idle or stopped, since they change the pages it works on. Other programs can use the same two endpoints, each with the header `Authorization: Bearer <token>`: `POST /api/pages` with `{"pages": [{"url": ..., "title": ..., "html": ...}]}` (`title` and `html` optional), and `GET /api/status`.
 
 ### Tag review
 

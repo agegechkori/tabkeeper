@@ -1,0 +1,169 @@
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --muted: #59636e;
+  --line: #d1d9e0;
+  --accent: #0f766e;
+  --accent-fg: #ffffff;
+  --button: #f6f8fa;
+  --ok: #1a7f37;
+  --problem: #b3261e;
+  font: 14px/1.45 system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1d2125;
+    --fg: #e6edf3;
+    --muted: #9198a1;
+    --line: #3d444d;
+    --accent: #2dd4bf;
+    --accent-fg: #062a27;
+    --button: #262c32;
+    --ok: #3fb950;
+    --problem: #ff7b72;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+body.popup {
+  width: 300px;
+  padding: 14px 16px 10px;
+}
+
+body.options {
+  max-width: 480px;
+  padding: 16px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.status {
+  margin: 2px 0 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.status.ok::before {
+  content: '● ';
+  color: var(--ok);
+}
+
+.status.problem {
+  color: var(--problem);
+}
+
+.label {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.scopes {
+  display: grid;
+  gap: 6px;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.scopes button,
+.actions button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  background: var(--button);
+  color: var(--fg);
+  text-align: left;
+}
+
+.scopes button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.count {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.job {
+  min-height: 1.45em;
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+
+.job.done {
+  color: var(--ok);
+}
+
+.job.error {
+  color: var(--problem);
+}
+
+footer {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+button.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+}
+
+label {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 14px;
+  font-weight: 600;
+}
+
+label small {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+input {
+  font: inherit;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+}
+
+.actions button[type='submit'] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+code {
+  font-size: 12px;
+}
