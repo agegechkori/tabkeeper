@@ -1,0 +1,127 @@
+# What a tag of the test sets is about, for the kind step of step_bench.py:
+# tag, kind (software: one program, library, language or service; field: a
+# kind of software or a field of work; other), and for software the program's
+# name. Labeled by hand; tags that could be read two ways are left out.
+python	software	python
+linux	software	linux
+godot	software	godot
+godot-engine	software	godot
+gdscript	software	godot
+rollup	software	rollup
+webpack	software	webpack
+figma	software	figma
+inkscape	software	inkscape
+blender	software	blender
+blender-tutorials	software	blender
+postgresql	software	postgres
+apache-kafka	software	kafka
+kafka-platform	software	kafka
+react	software	react
+react-hooks	software	react
+react-tutorial	software	react
+containerization	field
+container-orchestration	field
+javascript-bundler	field
+javascript-bundling	field
+data-processing	field
+data-transformation	field
+data-engineering	field
+data-pipelines	field
+workflow-orchestration	field
+japan	other
+indonesia	other
+big-cat	other
+birds	other
+solar-system	other
+astronomy	other
+fruit	other
+orchard	other
+periodic-table	other
+rust-iron-oxide	other
+coffee	other
+bread	other
+music-history	other
+climate-change	other
+vehicle-propulsion	other
+fish	other
+houseplants	other
+conservation	other
+python-snake	other
+dog	other
+horses	other
+tea	other
+cheese	other
+baking	other
+photography	other
+flying-objects	other
+bats	other
+sailing	other
+kayak	other
+beginner-surfing	other
+boat-inspection	other
+sailing-knots	other
+iceland-tourism	other
+iceland-travel	other
+iceland	other
+wedding-budget	other
+wedding-planning	other
+wedding-venue	other
+nautical-surf-forecast	other
+scuba-diving	other
+calligraphy	other
+wedding-dress	other
+wedding-invitations	other
+wedding-photographer-questions	other
+physics	other
+surfing	other
+scuba	other
+mechanical-keyboards	other
+woodworking	other
+minimalism	other
+mechanical-keyboard-switches	other
+keyboards	other
+home-improvement	other
+wood-finishes	other
+woodworking-sharpening	other
+lisbon-travel	other
+algarve	other
+portugal-trains	other
+portugal-travel	other
+portugal	other
+lisbon	other
+kitchen-remodeling	other
+kitchen-cabinets	other
+spanish-language-learning	other
+spanish-language-certification	other
+home-cooking	other
+kitchen-ventilation	other
+induction-cooking	other
+watercolor	other
+urban-sketching	other
+fermentation	other
+food-safety	other
+spanish-grammar	other
+spanish-subjunctive	other
+nitrogen-cycle	other
+aquarium-cycling	other
+historical-trade	other
+travel-planning	other
+strength-training	other
+chess-openings	other
+countertops	other
+mushroom-foraging	other
+puzzles	other
+vehicle-maintenance	other
+food-history	other
+woodworking-tools	other
+kitchen-remodel	other
+spanish-language	other
+time	other
+kitchen	other
+dele	other
+food-cuisines	other
+powerlifting	other
+knee	other
+chess	other
+car-maintenance	other
+crossword-puzzles	other

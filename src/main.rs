@@ -123,6 +123,17 @@ enum Command {
     },
     /// Show which config file is used, and an example config.
     Config,
+    /// Send recorded review requests again and print each with its new reply
+    /// (for experiments). FILE has one JSON line per request, as a review
+    /// writes them to the TABKEEPER_TRACE file: name, system, user, schema.
+    #[command(hide = true)]
+    Replay {
+        file: PathBuf,
+        /// Send each request's recorded system prompt, not the current
+        /// prompt for its name.
+        #[arg(long)]
+        recorded_prompts: bool,
+    },
 }
 
 #[tokio::main]
@@ -386,6 +397,10 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Command::Replay {
+            file,
+            recorded_prompts,
+        } => replay(&config, &file, recorded_prompts).await?,
         Command::Config => {
             match (&config_path, config::default_path()) {
                 (Some(p), _) => println!("Using config file {}.", p.display()),
@@ -397,6 +412,63 @@ async fn run(cli: Cli) -> Result<()> {
             }
             print!("\nExample config:\n\n{}", config::EXAMPLE);
         }
+    }
+    Ok(())
+}
+
+/// Sends the review requests of a trace file again, `run.concurrency` at a
+/// time, and prints each line with the new reply or error in place of the
+/// old one, in the file's order, and the request's time in `seconds`. A
+/// request gets the current system prompt
+/// for its name unless `recorded_prompts` is set or the prompt is made per
+/// request.
+async fn replay(config: &Config, file: &Path, recorded_prompts: bool) -> Result<()> {
+    use futures_util::stream::{self, StreamExt};
+    use llm::Reviewer;
+    let text = std::fs::read_to_string(file).with_context(|| format!("couldn't read {}", file.display()))?;
+    let mut cases: Vec<serde_json::Value> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let case: serde_json::Value = serde_json::from_str(line)
+            .with_context(|| format!("line {} of {} isn't JSON", n + 1, file.display()))?;
+        if !case["schema"].is_object() {
+            bail!("line {} of {} has no schema", n + 1, file.display());
+        }
+        cases.push(case);
+    }
+    let reviewer = llm::OpenAiCompatible::new(&config.reconcile.llm_config(&config.llm))?;
+    let reviewer = &reviewer;
+    let mut replies = stream::iter(cases.into_iter().map(|mut case| async move {
+        let name = case["name"].as_str().unwrap_or_default().to_string();
+        let user = case["user"].as_str().unwrap_or_default().to_string();
+        let system = match vocab::system_prompt(&name, config.tags.max_per_page) {
+            Some(current) if !recorded_prompts => current,
+            _ => case["system"].as_str().unwrap_or_default().to_string(),
+        };
+        let started = std::time::Instant::now();
+        let result = reviewer
+            .ask_json(&system, &user, &name, case["schema"].clone())
+            .await;
+        // Retries included: a request's own time, which a run's wall-clock
+        // time hides (concurrency, other work on the machine).
+        let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        if let Some(fields) = case.as_object_mut() {
+            fields.remove("reply");
+            fields.remove("error");
+            fields.insert("system".to_string(), serde_json::json!(system));
+            fields.insert("seconds".to_string(), serde_json::json!(seconds));
+            match result {
+                Ok(reply) => fields.insert("reply".to_string(), reply),
+                Err(err) => fields.insert("error".to_string(), serde_json::json!(format!("{err:#}"))),
+            };
+        }
+        case
+    }))
+    .buffered(config.run.concurrency.max(1));
+    while let Some(case) = replies.next().await {
+        println!("{case}");
     }
     Ok(())
 }
@@ -599,6 +671,13 @@ async fn vocabulary_review(
         ));
         return;
     }
+    let trial = match vocab::Trial::from_env() {
+        Ok(trial) => trial,
+        Err(err) => {
+            outcome.error = Some(format!("{err:#}"));
+            return;
+        }
+    };
     let r = &config.reconcile;
     let settings = vocab::Settings {
         cluster_similarity: r.cluster_similarity,
@@ -608,6 +687,7 @@ async fn vocabulary_review(
         concurrency: config.run.concurrency,
         umbrellas: r.umbrellas,
         umbrella_similarity: r.umbrella_similarity,
+        trial,
     };
     let retag = match vocab::retag(db, reviewer, embedder, &settings, say).await {
         Ok(retag) => retag,

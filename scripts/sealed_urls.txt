@@ -1,0 +1,860 @@
+# Sealed test set (docs/sealed-test-set.md): about 500 pages shaped like
+# one person's tabs, gathered on 2026-11-16 from web searches, Hacker News,
+# GitHub, documentation and Wikipedia. Sealed: nothing is tuned on it, and
+# its reviews are scored in totals only, never read by topic or by page.
+#
+# "# cluster: name" starts a topic. "pair-" topics have 2 pages and "one-"
+# topics 1. "# group: name: topic ..." names related topics, for a coarser
+# second score. "# ambiguous: a b ..." names topics that use one word in
+# different meanings. "# fails: URL reason" marks a page that doesn't load
+# with tabkeeper's fetcher, and "# thin: URL" one that loads with under 500
+# characters of text. "# repeats:" starts URLs that repeat a page above in
+# another form; they belong to no topic.
+
+# group: python-web-frameworks: django flask fastapi
+# group: note-taking-apps: obsidian notion logseq
+# group: databases: sqlite redis mongodb
+# group: endurance-sports: swimming triathlon
+# group: mind-body: yoga meditation
+# group: instruments: piano electric-guitar
+# group: electric-vehicles: electric-cars e-bikes
+# group: money: home-buying personal-budgeting
+# ambiguous: flask pair-thermos-flasks
+# ambiguous: django pair-django-reinhardt
+# ambiguous: latex pair-latex-gloves
+# ambiguous: piano pair-kitchen-scales one-fish-scales
+# ambiguous: bathroom-renovation pair-tiling-window-managers
+# ambiguous: piano pair-pitch-decks
+# ambiguous: vegetable-gardening pair-startup-funding
+# ambiguous: electric-guitar pair-bass-fishing
+
+# cluster: vietnam
+https://theplanetd.com/things-to-do-in-hanoi/
+https://localvietnam.com/hanoi-travel-guide/
+https://www.thecommonwanderer.com/blog/things-to-do-in-hanoi
+https://www.vietnamairlines.com/en/useful-information/travel-guide/things-to-do-in-old-quarter-hanoi
+https://www.expedia.co.uk/Hanoi-Old-Quarter.dx3000664659
+https://roamandthrive.com/ho-chi-minh-3-day-itinerary/
+https://breathingtravel.com/ho-chi-minh-itinerary/
+https://www.thecommonwanderer.com/blog/ho-chi-minh-city-itinerary
+https://www.moon.com/travel/planning/3-day-ho-chi-minh-city-itinerary
+https://grantourismotravels.com/how-to-choose-a-halong-bay-cruise/
+https://www.nomads-travel-guide.com/how-do-you-choose-a-ha-long-bay-cruise
+https://www.geekyexplorer.com/best-halong-bay-cruise/
+https://backpackbob.com/ha-long-bay-boat-cruise
+https://www.vietnamtourism.com/en/vietnam-by-train-routes-tickets-and-the-reunification-express
+https://localvietnam.com/train-travel-vietnam/
+https://adventuresofaplusk.com/first-class-vietnam-sleeper-train/
+https://travelchinaguide.com/asia/vietnam/train-tickets.htm
+https://vietnamtourism.com/en/visiting-hoi-an-the-complete-travel-guide-to-vietnam-s-lantern-city
+https://junglebosstours.com/explorer/tourism-blog/things-to-do-in-hoi-an
+https://theweek.com/arts-life/travel/961347/hoi-an-travel-guide-vietnam
+https://travel-stained.com/things-to-do-hoi-an-3-days/
+https://www.vietnamtourism.com/en/visa
+https://www.lagunalangco.com/vietnam-evisa-2026-complete-guide-for-foreign-travelers/
+https://ivisatravel.com/vietnam/p/e-visa
+https://us.trip.com/blog/vietnam-evisa-en/
+https://www.agoda.com/it-it/travel-guides/vietnam/ho-chi-minh-city/explore-ho-chi-minh-city-in-3-days-a-perfect-itinerary
+https://en.wikipedia.org/wiki/Hanoi
+https://en.wikipedia.org/wiki/Ho_Chi_Minh_City
+https://en.wikipedia.org/wiki/H%E1%BA%A1_Long_Bay
+https://en.wikipedia.org/wiki/H%E1%BB%99i_An
+https://en.wikipedia.org/wiki/Vietnamese_cuisine
+https://en.wikipedia.org/wiki/North%E2%80%93South_railway_%28Vietnam%29
+https://en.wikipedia.org/wiki/Visa_policy_of_Vietnam
+https://vi.wikipedia.org/wiki/H%C3%A0_N%E1%BB%99i
+https://vi.wikipedia.org/wiki/B%C3%A1nh_m%C3%AC_Vi%E1%BB%87t_Nam
+https://vi.wikipedia.org/wiki/%C4%90%C6%B0%E1%BB%9Dng_s%E1%BA%AFt_B%E1%BA%AFc_Nam
+https://vi.wikipedia.org/wiki/V%E1%BB%8Bnh_H%E1%BA%A1_Long
+https://fr.wikipedia.org/wiki/Baie_d%27Along
+https://de.wikipedia.org/wiki/Ho-Chi-Minh-Stadt
+https://de.wikipedia.org/wiki/Vietnamesische_K%C3%BCche
+
+# cluster: bathroom-renovation
+https://blockrenovation.com/guides/cost/bathroom-remodel-cost
+https://ambiancecreations.org/bath-remodeling-cost-breakdown/
+https://handymanstartup.com/how-to-tile-a-shower
+https://www.flooringclarity.com/how-tile-shower-step-step/
+https://architectureanddesign.com.au/features/list/diy-waterproofing-how-hard-can-it-be
+https://www.thisoldhouse.com/bathrooms/how-to-tile-a-shower
+https://makingmanzanita.com/shower-tile-installation
+https://www.wayfair.co.uk/sca/ideas-and-advice/rooms/how-to-tile-a-shower-T4242
+https://www.realhomes.com/advice/how-to-tile-a-shower
+https://www.homeserve.com/en-us/blog/how-to/tile-shower
+https://www.defusco.com/waterproofing-shower-walls-for-tile/
+https://www.hgtv.com/how-to/home-improvement/how-to-install-a-shower-tile-wall
+https://teodorvanities.com/blogs/tips-and-guides/how-to-choose-a-bathroom-vanity
+https://lowes.com/n/buying-guide/bathroom-vanity-buying-guide1
+https://www.signaturehardware.com/lc_buying_guide-bathroom-vanity
+https://www.cymax.com/A-Buying-Guide-for-Bathroom-Vanities--P1.htm
+https://stefanasilber.com/bathroom-vanities/
+https://www.flooranddecor.com/get-floored/inform/blog-article-3828.html
+https://willowbathandvanity.com/pages/bathroom-vanity-buying-guide
+https://inspectapedia.com/ventilation/Bathroom_Vent_Fan_Sizing.php
+https://www.hunker.com/13725560/bathroom-vent-fan-guide-choosing-sizing-and-buying-guide
+https://www.homedepot.com/c/ab/bathroom-fans-buying-guide/9ba683603be9fa5395fab90ab995103
+https://www.zoro.com/resourcehub/how-to-select-a-bathroom-exhaust-fan
+https://help.broan-nutone.com/en/bath-fans/How-do-I-properly-size-an-exhaust-fan-for-my-bathroom-288
+https://www.thisoldhouse.com/bathrooms/how-to-choose-exhaust-fan
+https://www.pickhvac.com/hvac/bathroom-fan-cfm/
+https://bau.net/text/240412-badezimmer-renovieren-umsetzung
+https://toom.de/selbermachen/bad-sanitaer/bad-renovieren/
+https://www.bauhaus.info/tipps-ideen/bauen-renovieren/badezimmer-renovieren
+https://en.wikipedia.org/wiki/Bathroom
+https://en.wikipedia.org/wiki/Shower
+https://en.wikipedia.org/wiki/Tile
+
+# cluster: learning-german
+https://www.lingoda.com/blog/en/german-case/
+https://www.iwillteachyoualanguage.com/learn/german/german-tips/german-cases-explained
+https://bausteine.substack.com/p/an-introduction-to-german-cases
+https://www.dummies.com/languages/german/german-all-in-one-for-dummies-cheat-sheet/
+https://preply.com/en/blog/german-cases-explained
+https://berlitz.com/blog/german-cases-dative-accusative-nominative-genitive
+https://www.mezzoguild.com/learn/german/grammar/cases
+https://www.germanwithantrim.com/german-cases
+https://www.mosalingua.com/en/best-podcasts-for-learning-german/
+https://www.lingoda.com/blog/en/best-german-podcasts-to-learn-german/
+https://migaku.com/blog/language-fun/best-german-podcasts
+https://www.fluentu.com/blog/german/best-learn-german-language-podcasts/
+https://www.the-berliner.com/berlin/german-language-learning-podcasts-tips/
+https://www.thelocal.com/20180626/best-podcasts-to-take-your-german-to-the-next-level
+https://storylearning.com/learn/german/german-tips/german-learning-apps
+https://babbel.com/en/magazine/german-podcasts/
+https://www.olesentuition.co.uk/single-post/preparing-for-the-goethe-zertifikat-b1
+https://www.goethe.de/ins/ge/en/spr/kur/prf.html
+https://lingviko-website.pages.dev/blog/how-to-pass-goethe-b1
+https://deutsch-pruefung.de/goethe/b1
+https://en.wikipedia.org/wiki/German_grammar
+https://en.wikipedia.org/wiki/German_declension
+https://de.wikipedia.org/wiki/Deutsche_Grammatik
+https://de.wikipedia.org/wiki/Goethe-Zertifikat
+https://studyflix.de/deutsch/nebensatzarten-8339
+https://www.lingoda.com/blog/de/so-bildest-du-einfache-deutsche-saetze
+https://www.mosalingua.com/de/deutscher-satzbau-unsere-tipps-und-tricks/
+https://is.muni.cz/el/phil/jaro2011/NJII_652/Nebensatze.pdf?lang=en
+
+# cluster: piano
+https://www.instructables.com/How-to-Play-a-C-Major-Scale-on-the-Piano-for-Begin
+https://fundamentals-of-piano-practice.readthedocs.io/chapter1/ch1_procedures/II.18.html
+https://music2me.com/en/magazine/piano-scales
+https://www.musicradar.com/how-to/which-piano-scales-should-you-learn-first
+https://pianowithjonny.com/piano-lessons/the-ultimate-scale-exercise/
+https://www.skoove.com/blog/c-major-scale/
+https://tonebase.co/piano-blog-posts/piano-scales-complete-guide
+https://hoffmanacademy.com/blog/piano-scales
+https://robertkelleyphd.com/home/scalfing.htm
+https://musicradar.com/news/best-digital-pianos-for-beginners
+https://us.donnermusic.com/blogs/buying-guides/best-digital-pianos-for-beginner
+https://pianoers.com/best-beginner-pianos/
+https://americansongwriter.com/best-digital-pianos-for-beginners/
+https://findingdulcinea.com/best-digital-pianos-for-beginners/
+https://www.musicalhow.com/keyboards-with-weighted-keys-for-beginner/
+https://violetrecording.com/best-digital-pianos-for-beginners/
+https://nkoda.com/blog/how-to-read-piano-sheet-music
+https://skoove.com/blog/how-to-read-piano-sheet-music
+https://www.merriammusic.com/school-of-music/how-to-read-piano-sheet-music/
+https://medium.com/@tedslistofficial/how-to-read-piano-sheet-music-animation-f55b1cc3135e
+https://www.ubisoft.com/en-us/game/rocksmith/plus/news-updates/7acwF2Au35EIJs63oqRILn/how-to-read-piano-notes-simplified-guide
+https://pianowizardacademy.com/music-learners/how-to-read-sheet-music-basics/
+https://newyorkjazzworkshop.com/how-to-read-sheet-music/
+https://en.wikipedia.org/wiki/Piano
+https://en.wikipedia.org/wiki/Digital_piano
+https://en.wikipedia.org/wiki/Piano_pedagogy
+https://en.wikipedia.org/wiki/Sheet_music
+https://www.musicnotes.com/blog/how-much-should-you-practice-the-piano-each-day
+https://www.buzzsprout.com/2322185/15789546/transcript
+https://sites.google.com/site/classicalmusicincolor/best-of-web-piano-tips/piano-practice
+
+# cluster: vegetable-gardening
+https://www.ufseeds.com/pages/how-to-grow-tomatoes
+https://www.gardenia.net/guide/how-to-grow-tomatoes-complete-planting-care-guide
+https://parkseed.com/how-to-grow-tomatoes/a/113
+https://thefarmerslamp.com/growing-tomatoes/
+https://sowrightseeds.com/blogs/planters-library/how-to-grow-tomatoes-from-seed-complete-guide
+https://gardeningknowhow.com/edible/vegetables/tomato/growing-tomatoes-guide.htm
+https://www.houseoftents.co.uk/raised-bed/how-to-fill/
+https://www.homedepot.com/c/ai/ideas-and-tips-for-your-raised-garden/9ba683603be9fa5395fab90da8615ba
+https://www.bobvila.com/articles/how-to-fill-a-raised-garden-bed.md
+https://gardenbetty.com/soil-mix-raised-bed/
+https://www.workshop.bunnings.com.au/discussion/40914/how-to-fill-a-raised-garden-bed
+https://homesteadandchill.com/wprm_print/how-to-fill-raised-garden-beds-with-organic-soil
+https://www.hgtv.com/gardening/gardening-tips/fill-raised-garden-bed-pictures
+https://oldworldgardenfarms.com/2021/11/30/filling-your-raised-beds/
+https://harvesttotable.com/organic-pest-control/
+https://www.nybg.org/content/uploads/2017/03/OrganicPestControl.pdf
+https://www.almanac.com/controlling-pests-organic-garden
+https://www.themeateater.com/wild-and-whole/gardening/the-best-organic-pest-control-for-gardens
+https://www.motherearthnews.com/organic-gardening/pest-control/organic-pest-control-zm0z11zsto
+https://homesteadandchill.com/organic-pest-control-25-ways-stop-pests/
+https://en.wikipedia.org/wiki/Kitchen_garden
+https://en.wikipedia.org/wiki/Raised-bed_gardening
+https://en.wikipedia.org/wiki/Tomato
+https://www.botanicalinterests.com/blogs/learn/start-seeds-indoors
+https://extension.umn.edu/planting-and-growing-guides/starting-seeds-indoors
+https://savvygardening.com/when-to-start-vegetable-seeds-indoors/
+https://extension.umd.edu/resource/starting-seeds-indoors
+https://amymanning.substack.com/p/my-seed-starting-lights-and-sowing
+https://www.consoglobe.com/reussir-semis-tomates-cg?amp
+https://reporterre.net/Tomates-aubergines-salades-comment-reussir-ses-semis
+https://www.jardiner-malin.fr/fiche/semis-tomate.html
+
+# cluster: home-buying
+https://www.foxbusiness.com/personal-finance/first-time-homebuyer-guide
+https://www.bankrate.com/real-estate/first-time-homebuyer-guide
+https://www.chase.com/personal/mortgage/education/buying-a-home/buy-home-initial-steps
+https://www.newamericanfunding.com/learning-center/guides/first-time-homebuyer-guide-your-step-by-step-path-to-homeownership/
+https://www.wsbtv.com/news/first-time-homebuyer-guide-every-step-detailed-budgeting-close/5IYXHSWCXZKMDJZXNZ5CJAPLCQ/
+https://www.bobvila.com/articles/how-to-get-a-mortgage/
+https://homebuyinginstitute.com/homebuyingprocess_article13.php
+https://www.mortgageresearch.com/articles/how-to-get-a-mortgage/
+https://www.ownup.com/learn/steps-for-first-time/
+https://www.homelight.com/blog/buyer-closing-costs/
+https://www.thepricer.org/how-much-are-closing-costs/
+https://griffinfunding.com/blog/mortgage/how-much-are-closing-costs
+https://www.redfin.com/resources/how-much-are-closing-costs
+https://zillow.com/learn/closing-costs
+https://realestatenavigator.beehiiv.com/p/closing-costs-explained-who-pays-what-and-how-much
+https://www.cnbc.com/select/closing-costs/
+https://en.wikipedia.org/wiki/Mortgage
+https://en.wikipedia.org/wiki/Closing_costs
+https://en.wikipedia.org/wiki/Home_inspection
+https://www.zillow.com/learn/home-inspection-checklist
+https://www.rocketmortgage.com/learn/home-inspection-checklist
+https://www.spectora.com/r/home-inspection-checklist/
+https://themortgagereports.com/37715/home-inspection-checklist-what-to-expect-on-inspection-day
+https://housemaster.com/blog/ultimate-home-inspection-checklist-what-every-buyer-and-seller-should-know
+https://consumeraffairs.com/finance/home-inspection-checklist.html
+https://www.redfin.com/blog/what-do-home-inspectors-look-for/
+
+# cluster: django
+https://github.com/django/django
+https://en.wikipedia.org/wiki/Django_%28web_framework%29
+https://www.djangoproject.com/weblog/2025/jul/13/happy-20th-birthday-django/
+https://www.djangoproject.com/weblog/2023/dec/04/django-50-released/
+http://www.limedaring.com/im-a-designer-who-learned-django-and-launched-her-first-webapp-in-6-weeks/
+https://docs.djangoproject.com/en/5.2/intro/tutorial01/
+https://docs.djangoproject.com/en/5.2/topics/db/queries/
+https://docs.djangoproject.com/en/5.2/ref/models/querysets/
+https://docs.djangoproject.com/en/5.2/topics/auth/
+
+# cluster: flask
+https://en.wikipedia.org/wiki/Flask_%28web_framework%29
+https://www.twilio.com/blog/build-a-whatsapp-chatbot-with-python-flask-and-twilio
+http://robert.io/blog/2013/05/22/im-writing-a-book-on-flask/
+https://flask.palletsprojects.com/en/stable/quickstart/
+https://flask.palletsprojects.com/en/stable/tutorial/
+https://flask.palletsprojects.com/en/stable/patterns/
+https://flask.palletsprojects.com/en/stable/tutorial/layout/
+https://github.com/pallets/flask
+
+# cluster: fastapi
+https://github.com/fastapi/fastapi
+https://en.wikipedia.org/wiki/FastAPI
+https://fastapi.tiangolo.com/
+https://github.com/tiangolo/sqlmodel
+https://fastapi.tiangolo.com/tutorial/first-steps/
+https://fastapi.tiangolo.com/tutorial/path-params/
+https://fastapi.tiangolo.com/tutorial/dependencies/
+https://github.com/samuelcolvin/pydantic/issues/2678
+
+# cluster: obsidian
+https://en.wikipedia.org/wiki/Obsidian_%28software%29
+https://ezhik.jp/obsidian/note-codes/
+https://www.ssp.sh/blog/obsidian-note-taking-workflow/
+https://www.thefortunelabs.com/knowledge/obsidian-note-taking-app/
+https://www.fastcompany.com/90960653/why-people-are-obsessed-with-obsidian-the-indie-darling-of-notetaking-apps
+https://github.com/obsidianmd/obsidian-skills
+https://github.com/memgraph/odin
+https://obsidian.md/blog/future-of-plugins/
+
+# cluster: notion
+https://en.wikipedia.org/wiki/Notion_%28productivity_software%29
+https://3perf.com/blog/notion/
+https://www.forbes.com/sites/davidjeans/2020/04/01/buzzy-work-app-notion-hits-2-billion-valuation/
+https://www.notionapps.com
+https://twitter.com/NotionStatus/status/1707157084431622313
+https://www.notion.so/personal
+https://developers.notion.so
+
+# cluster: logseq
+https://github.com/logseq/logseq
+https://en.wikipedia.org/wiki/Logseq
+https://logseq.com/?
+https://nsirap.com/posts/067-after-obsidian-and-logseq-i-try-dendron/
+https://github.com/logseq/logseq/releases
+
+# cluster: sqlite
+https://en.wikipedia.org/wiki/SQLite
+https://phiresky.github.io/blog/2021/hosting-sqlite-databases-on-github-pages/
+https://fly.io/blog/all-in-on-sqlite-litestream/
+https://tailscale.com/blog/sqlite-wal-reset-bug
+https://antonz.org/sqlite-is-not-a-toy-database/
+https://www.sqlite.org/whentouse.html
+https://www.sqlite.org/fts5.html
+https://www.sqlite.org/wal.html
+
+# cluster: redis
+https://en.wikipedia.org/wiki/Redis
+http://antirez.com/news/133
+https://antirez.com/news/151
+https://redislabs.com/blog/redis-turns-10/
+https://spin.atomicobject.com/2021/02/04/redis-postgresql/
+https://redis.io/docs/latest/develop/data-types/strings/
+https://redis.io/docs/latest/develop/data-types/json/
+https://redis.io/docs/latest/develop/data-types/hashes/
+
+# cluster: mongodb
+https://en.wikipedia.org/wiki/MongoDB
+http://developer.olery.com/blog/goodbye-mongodb-hello-postgresql/
+https://www.infoq.com/news/2020/05/Jepsen-MongoDB-4-2-6/
+https://aphyr.com/posts/322-call-me-maybe-mongodb-stale-reads
+http://www.sarahmei.com/blog/2013/11/11/why-you-should-never-use-mongodb/
+https://www.mongodb.com/docs/manual/aggregation/
+https://www.mongodb.com/docs/manual/crud/
+https://www.mongodb.com/docs/manual/indexes/
+
+# cluster: swimming
+https://support.myswimpro.com/en/articles/6350502-5-freestyle-drills-for-beginner-swimmers
+https://www.usms.org/fitness-and-training/articles-and-videos/videos/learn-to-swim-freestyle-with-this-drill-progression
+https://www.yahoo.com/lifestyle/four-skill-specific-beginner-swim-173233330.html
+https://plt4m.com/blog/freestyle-drills-for-beginners/
+https://medium.com/@borntoswim_usa/5-beginner-freestyle-swim-tips-763acfae85b6
+https://swim-teach.com/how-to-swim-freestyle.html
+https://www.sunsationalswimschool.com/blog/5-drills-to-improve-your-freestyle-swimming-technique
+https://goldmedalswimschool.com/mastering-freestyle-swimming-technique-for-beginners-essential-tips/
+https://en.wikipedia.org/wiki/Front_crawl
+https://en.wikipedia.org/wiki/Swimming_%28sport%29
+
+# cluster: triathlon
+https://www.active.com/triathlon/articles/a-beginners-sprint-triathlon-training-plan
+https://www.tri247.com/triathlon-training/sprint-triathlon-training-plan-8-week
+https://rouvy.com/en/blog/sprint-triathlon-training-plan
+https://health.clevelandclinic.org/triathlon-training-plan
+https://marathonhandbook.com/sprint-triathlon-training-plan/
+https://www.trainingpeaks.com/blog/transition-clinic-part-one-mastering-t1-swim-to-bike/
+https://triathlonmagazine.ca/training/transition-like-a-pro-with-these-simple-tips/
+https://en.wikipedia.org/wiki/Triathlon
+
+# cluster: yoga
+https://www.yogajournal.com/practice/10-minute-yoga-poses-for-beginners/
+https://manduka.com/blogs/mandukamag/10-basic-yoga-poses-for-beginners
+https://www.blackmores.com.au/energy/yoga/yoga-poses-for-beginners
+https://onepeloton.com/blog/yoga-exercises-for-beginners
+https://www.nike.com/a/at-home-yoga-for-beginners
+https://yogawithadriene.com/wp-content/uploads/2021/06/Yoga-For-Complete-Beginners-20-Minute-Home-Yoga-Workout.en_.txt
+https://8fit.com/fitness/20-minute-yoga-for-beginners-at-home-routine/
+https://en.wikipedia.org/wiki/Yoga_as_exercise
+
+# cluster: meditation
+https://shambhala.org/meditation-for-beginners/
+https://www.riteaid.com/articles/meditation-101-mindfulness-for-beginners
+https://www.shortform.com/blog/start-meditating/
+https://www.mindful.org/meditation-for-beginners/
+https://www.rula.com/blog/mindfulness-meditation-beginners
+https://mindworks.org/blog/how-to-start-meditating/
+https://blog.calm.com/blog/mindfulness-for-beginners
+https://en.wikipedia.org/wiki/Mindfulness
+
+# cluster: typescript
+https://en.wikipedia.org/wiki/TypeScript
+https://devblogs.microsoft.com/typescript/typescript-native-port/
+https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/
+https://www.richard-towers.com/2023/03/11/typescripting-the-technical-interview.html
+https://www.youtube.com/watch?v=0mCsluv5FXA
+https://www.typescriptlang.org/docs/handbook/2/everyday-types.html
+https://www.typescriptlang.org/docs/handbook/2/narrowing.html
+https://www.typescriptlang.org/docs/handbook/2/generics.html
+
+# cluster: amateur-radio
+https://en.wikipedia.org/wiki/Amateur_radio
+http://www.arrl.org/
+https://www.jeffgeerling.com/blog/2023/getting-my-amateur-radio-ham-license
+https://www.amsat.org/amsat-history/
+https://www.electronics-notes.com/articles/ham_radio/amateur-propagation/moonbounce-propagation-eme.php
+https://www.latimes.com/world-nation/story/2022-10-27/taiwan-ham-radio-amateurs-civil-defense
+https://yotaregion2.org/cincinnati-2020/
+
+# cluster: podcasting
+https://en.wikipedia.org/wiki/Podcast
+https://mattstoller.substack.com/p/will-spotify-ruin-podcasting
+https://blog.usejournal.com/how-i-made-8-000-per-month-podcasting-and-why-you-probably-dont-want-to-855966a557aa
+https://mattstauffer.com/blog/setting-up-your-webcam-lights-and-audio-for-remote-work-podcasting-videos-and-streaming/
+https://marco.org/2016/05/07/apple-role-in-podcasting
+https://about.radiopublic.com/why-podcasting-still-needs-rss-6a2779e94e96
+https://www.theverge.com/2019/4/5/18295732/podcast-microphone-best-top-price-specs-features-rode-blue-shure
+
+# cluster: candle-making
+https://thoughtfulcandles.com/candle-making-tips/
+https://en.wikipedia.org/wiki/Candle
+https://en.wikipedia.org/wiki/Soy_candle
+https://www.alphafoodie.com/candle-making-for-beginners/
+https://candlescience.com/learning/beginner-candle-making-with-soy-wax
+https://villagecraftandcandle.com/blogs/news/soy-wax-for-candle-making
+
+# cluster: genealogy
+https://en.wikipedia.org/wiki/Genealogy
+https://www.nytimes.com/interactive/2025/06/11/magazine/pope-leo-xiv-ancestry-family-tree.html
+https://github.com/samoilev/swarm
+https://www.buzzfeednews.com/article/peteraldhous/hackers-gedmatch-dna-privacy
+http://www.sacbee.com/news/local/crime/article209913514.html
+https://gramps-project.org
+http://www.ktvu.com/news/dna-linked-to-golden-state-killer-arrest-came-from-a-genealogy-website
+https://en.wikipedia.org/wiki/Family_tree
+
+# cluster: electric-guitar
+https://www.riffhard.com/how-to-get-into-electric-guitar/
+https://www.musora.com/blog/how-to-learn-guitar/
+https://www.andyguitar.co.uk/videos/new-electric-guitarist-start-here
+https://www.musicnotes.com/blog/how-to-choose-tune-play-your-first-guitar-beginner-tips
+https://music2me.com/en/magazine/learn-electric-guitar
+https://sillymodes.github.io/geargate/hobbies/electric-guitar.html
+https://www.guitarmasterymethod.com/what-to-do-when-you-get-your-first-electric-guitar/
+https://en.wikipedia.org/wiki/Electric_guitar
+https://en.wikipedia.org/wiki/Bass_guitar
+
+# cluster: electric-cars
+https://en.wikipedia.org/wiki/Electric_car
+http://www.autoblog.com/2017/07/25/toyota-long-range-fast-charging-solid-state-electric-car-ev/
+https://www.bloomberg.com/news/articles/2024-02-27/apple-cancels-work-on-electric-car-shifts-team-to-generative-ai
+https://modernengineeringmarvels.com/2025/07/22/surprising-science-how-electric-cars-quietly-transform-urban-air/
+https://www.theguardian.com/environment/2021/jan/19/global-sales-of-electric-cars-accelerate-fast-in-2020-despite-covid-pandemic
+https://www.businessinsider.com/electric-car-ev-sales-prices-problem-transportation-2024-1
+https://electrek.co/2022/04/26/quantumscape-updates-q1-2022-report-includes-new-16-layer-solid-state-cell-and-scaled-manufacturing/
+https://www.cnet.com/roadshow/news/7-11-charging-station-ev-500-2022/
+
+# cluster: e-bikes
+https://en.wikipedia.org/wiki/E-bike
+https://www.nytimes.com/2017/11/23/business/e-bikes-electric-bicycles.html
+https://www.theatlantic.com/technology/archive/2022/08/ebike-electric-bikes-climate-change-exercise/671305/
+https://www.theverge.com/2023/3/18/23645151/cargo-ebike-electric-golden-age-prices-utility-dtc
+https://jacquesmattheij.com/long-range-ebike/
+https://yilunzh.com/2017/12/30/first-100-miles-on-my-e-bike-what-i-learned/
+https://spectrum.ieee.org/a-diy-e-bike-conversion-on-the-cheap
+
+# cluster: personal-budgeting
+https://en.wikipedia.org/wiki/Personal_budget
+https://ramseysolutions.com/budgeting/50-20-30-budget-rule
+https://www.supermoney.com/encyclopedia/budget
+https://www.chase.com/personal/banking/education/budgeting-saving/50-20-30-budget-rule
+https://penfed.org/learn/5-proven-budgeting-strategies
+https://www.quicken.com/blog/50-30-20-rule-and-how-to-use-it/
+https://www.incharge.org/financial-literacy/budgeting-saving/50-30-20-rule/
+
+# cluster: intermittent-fasting
+https://en.wikipedia.org/wiki/Intermittent_fasting
+https://pubmed.ncbi.nlm.nih.gov/33110154/
+https://www.gwern.net/docs/longevity/2019-decabo.pdf
+http://well.blogs.nytimes.com/2016/03/07/intermittent-fasting-diets-are-gaining-acceptance/
+https://qz.com/1419105/a-diet-guru-explains-why-you-should-eat-dinner-at-2pm/
+https://www.washingtonpost.com/health/intermittent-fasting-works-for-many--not-only-for-weight-loss-but-also-for-heart-health/2020/06/12/11420c1c-a4d5-11ea-b619-3f9133bbb482_story.html
+https://pubmed.ncbi.nlm.nih.gov/37889487/
+
+# cluster: latex
+https://en.wikipedia.org/wiki/LaTeX
+https://castel.dev/post/lecture-notes-1/
+https://github.com/SwiftLaTeX/SwiftLaTeX
+https://lwn.net/Articles/1037577/
+http://webdemo.visionobjects.com/equation.html?locale=default
+https://www.ejmastnak.com/tutorials/vim-latex/intro/
+https://github.com/overleaf/overleaf
+
+# cluster: backyard-chickens
+https://civileats.com/2025/02/18/op-ed-egg-prices-are-soaring-bring-out-the-backyard-hens/
+http://www.nwedible.com/2013/05/you-absolutely-should-not-get-backyard-chickens.html
+https://apnews.com/article/backyard-chickens-high-egg-prices-6ff8ffa7aa3df5e1623b897fcffce10b
+https://www.altaonline.com/dispatches/a37170667/backyard-pandemic-chickens/
+https://www.nytimes.com/2017/09/04/health/backyard-chickens-carry-a-hidden-risk-salmonella.html
+https://thehustle.co/how-much-does-it-cost-to-raise-chickens-coronavirus/
+https://en.wikipedia.org/wiki/Poultry_farming
+
+# cluster: ski-touring
+https://en.wikipedia.org/wiki/Ski_touring
+https://ellis-brigham.com/ski-touring-kit-list
+https://www.bruendl.at/en/magazine/ski-touring-for-beginners
+https://www.ridestore.com/mag/ski-touring-for-beginners/
+https://www.mec.ca/en/explore/how-to-prepare-for-ski-touring
+https://www.backcountry.com/explore/essentials-of-ski-touring
+https://www.skiclub.co.uk/discover-snowsports/ski-touring/
+
+# cluster: pair-bass-fishing
+https://en.wikipedia.org/wiki/Bass_fishing
+https://grantland.com/features/bass-fishing-cheaters/
+
+# cluster: pair-bullet-journals
+http://qz.com/701309/people-are-falling-in-love-with-a-simple-productivity-system-that-just-uses-pen-and-paper/
+https://www.popsci.com/bullet-journal-guide
+
+# cluster: pair-composting-toilets
+https://en.wikipedia.org/wiki/Composting_toilet
+https://www.theguardian.com/global/2019/dec/09/no-flush-movement-composting-toilet-clean-water-waste-fertiliser-eco-revolution
+
+# cluster: pair-crossfit
+https://en.wikipedia.org/wiki/CrossFit
+https://medium.com/p/97bcce70356d
+
+# cluster: pair-django-reinhardt
+https://en.wikipedia.org/wiki/Django_Reinhardt
+https://www.messynessychic.com/2024/04/12/djangos-journey-the-making-of-the-nomadic-king-of-french-swing/
+
+# cluster: pair-espresso
+https://en.wikipedia.org/wiki/Espresso
+https://velofuso.com
+
+# cluster: pair-jet-lag
+https://en.wikipedia.org/wiki/Jet_lag
+https://www.cbc.ca/news/canada/british-columbia/daylight-time-bc-sleep-experts-1.5342620
+
+# cluster: pair-kitchen-scales
+https://liore.com/arduino-esp32-load-cell-kitchen-scale-home-assistant/
+http://www.nytimes.com/2011/09/14/dining/tipping-the-balance-for-kitchen-scales.html?_r=1&hp
+
+# cluster: pair-latex-gloves
+https://news.umich.edu/nitrile-and-latex-gloves-may-cause-overestimation-of-microplastics-u-m-study-reveals/
+https://www.bbc.com/news/world-asia-55053846
+
+# cluster: pair-lock-picking
+http://www.blurofinsanity.com/mit/lockpick.html
+https://github.com/etinaude/Lock-Picking-Robot
+
+# cluster: pair-northern-lights
+https://www.npr.org/2025/11/12/nx-s1-5274739/northern-lights-aurora-borealis-solar-storms
+https://www.cnn.com/2019/03/22/us/northern-lights-aurora-borealis-trnd/index.html
+
+# cluster: pair-pitch-decks
+https://www.ycombinator.com/library/8d-how-to-build-a-great-series-a-pitch-and-deck
+https://mixpanel.com/blog/2014/12/18/open-sourcing-our-pitch-deck-that-helped-us-get-our-865m-valuation
+
+# cluster: pair-sourdough-starter
+https://brainbaking.com/post/2025/04/my-sourdough-starter-has-twins/
+http://justinmklam.com/posts/2018/06/sourdough-starter-monitor/
+
+# cluster: pair-standing-waves
+https://en.wikipedia.org/wiki/Standing_wave
+http://blog.makezine.com/2012/05/02/dripping-water-turned-into-standing-waves/
+
+# cluster: pair-startup-funding
+https://en.wikipedia.org/wiki/Seed_money
+https://blog.langchain.dev/announcing-our-10m-seed-round-led-by-benchmark/
+
+# cluster: pair-thermos-flasks
+https://en.wikipedia.org/wiki/Vacuum_flask
+https://en.wikipedia.org/wiki/Thermos_LLC
+
+# cluster: pair-tide-pools
+https://en.wikipedia.org/wiki/Tide_pool
+https://thetidepool.org/
+
+# cluster: pair-tiling-window-managers
+https://en.wikipedia.org/wiki/Tiling_window_manager
+https://i3wm.org/
+
+# cluster: pair-typefaces
+https://en.wikipedia.org/wiki/Typeface
+https://rsms.me/inter/
+
+# cluster: pair-wine-tasting
+http://www.npr.org/blogs/13.7/2014/08/08/338839598/is-wine-tasting-junk-science
+http://io9.com/wine-tasting-is-bullshit-heres-why-496098276?
+
+# cluster: one-air-fryer
+https://airfry.pro
+
+# cluster: one-alibaba-not-found
+https://spice.alibaba.com/spice-basics/how-to-grow-tomatoes-from-seeds
+
+# cluster: one-axolotl
+https://www.bbc.com/news/articles/c9d4zgnqpqeo
+
+# cluster: one-b-tree
+https://pgm.di.unipi.it/
+
+# cluster: one-baldurs-gate
+https://larian.com/support/faqs/steam-deck-native-version_121
+
+# cluster: one-bayeux-tapestry
+https://diamondgeezer.blogspot.com/2026/09/readings-bayeux-tapestry.html
+
+# cluster: one-black-hole
+https://www.bbc.com/news/science-environment-47891902
+
+# cluster: one-bloom-filter
+https://gopiandcode.uk/logs/log-bloomfilters-debunked.html
+
+# cluster: one-brian-sunter-home
+https://briansunter.com/graph/#/page/logseq-social
+
+# cluster: one-caffeine
+https://news.uark.edu/articles/52447/caffeine-boosts-problem-solving-ability-but-not-creativity-study-indicates
+
+# cluster: one-capybara
+https://en.wikipedia.org/wiki/Capybara
+
+# cluster: one-carbonara
+https://iza.ac/posts/2026/06/food-authenticity/
+
+# cluster: one-carry-on
+https://www.france24.com/en/live-news/20250624-eu-lawmakers-vote-to-bar-carry-on-luggage-fees-on-planes
+
+# cluster: one-cold-brew
+https://www.unsw.edu.au/newsroom/news/2024/05/Ultrasonic_cold_brew_coffee_ready_under_three_minutes
+
+# cluster: one-cpr
+https://www.npr.org/sections/health-shots/2023/05/29/1177914622/a-natural-death-may-be-preferable-for-many-than-enduring-cpr
+
+# cluster: one-curl
+https://daniel.haxx.se/blog/2026/06/15/curl-summer-of-bliss/
+
+# cluster: one-dark-matter
+http://www.spacetelescope.org/news/heic1806/
+
+# cluster: one-dolomites
+https://www.bbc.com/future/article/20250819-why-italys-beloved-ancient-monolith-is-falling
+
+# cluster: one-drywall
+https://www.worksinprogress.news/p/the-wonder-of-modern-drywall
+
+# cluster: one-ebook-tools
+https://bookdrop.cc/
+
+# cluster: one-elden-ring
+https://artreview.com/the-boschian-horror-of-elden-ring/
+
+# cluster: one-eras-tour
+https://blog.jgc.org/2024/05/controlling-taylor-swift-eras-tour.html
+
+# cluster: one-extreme-ironing
+https://en.wikipedia.org/wiki/Extreme_ironing
+
+# cluster: one-fibonacci-sequence
+https://en.wikipedia.org/wiki/Fibonacci_sequence
+
+# cluster: one-fish-scales
+https://www.mdpi.com/2079-4991/14/5/463
+
+# cluster: one-floating-point
+https://tinyletter.com/jamesbowman/letters/i-have-found-an-excellent-programmer-named-steve-wozniac
+
+# cluster: one-git-bisect
+https://kevin3010.github.io/git/2025/11/02/At-the-end-you-use-git-bisect.html
+
+# cluster: one-gobekli-tepe
+https://archaeologymag.com/2026/09/gobeklitepe-burials-hundreds-of-scattered-bones/
+
+# cluster: one-great-fire-of-london
+https://en.wikipedia.org/wiki/Great_Fire_of_London
+
+# cluster: one-hammurabi
+https://ehammurabi.org/#laws
+
+# cluster: one-hummus
+http://www.bbc.com/travel/story/20171211-who-invented-hummus
+
+# cluster: one-ipv6
+https://www.google.com/intl/en/ipv6/statistics.html?yzh=28197
+
+# cluster: one-james-webb
+https://cosmosmagazine.com/space/exploration/first-photos-james-webb-telescope/
+
+# cluster: one-kintsugi
+https://en.wikipedia.org/wiki/Kintsugi
+
+# cluster: one-lighthouse-of-alexandria
+https://en.wikipedia.org/wiki/Lighthouse_of_Alexandria
+
+# cluster: one-mansa-musa
+https://www.bbc.co.uk/news/world-africa-47379458
+
+# cluster: one-markdown
+http://standardmarkdown.com/
+
+# cluster: one-marrakech
+https://www.nybooks.com/daily/2019/08/03/casablancas-gift-to-marrakech-and-the-birth-of-moroccos-modern-art-movement/
+
+# cluster: one-mechanical-watch
+https://ciechanow.ski/mechanical-watch/
+
+# cluster: one-microplastics
+https://www.cbc.ca/news/technology/bottled-water-microplastics-1.4575045
+
+# cluster: one-midi-keyboard
+https://www.theregister.com/2022/12/14/firefox_108/
+
+# cluster: one-notre-dame
+https://www.bbc.co.uk/news/world-europe-47941794
+
+# cluster: one-octopus
+https://lithub.com/the-octopus-an-alien-among-us/
+
+# cluster: one-office-chair
+http://www.businessweek.com/print/magazine/content/10_19/b4177071221162.htm
+
+# cluster: one-olympics-ceremony
+https://sports.yahoo.com/olympics-opening-ceremony-draws-abysmal-ratings-why-arent-americans-tuning-in-011318548.html
+
+# cluster: one-oppenheimer
+https://arstechnica.com/gadgets/2023/07/imax-emulates-palmpilot-software-to-power-oppenheimers-70-mm-release/
+
+# cluster: one-pancakes
+https://www.absurdlyoptimized.com/recipes/pancakes/
+
+# cluster: one-paper-airplanes
+https://www.foldnfly.com/
+
+# cluster: one-parked-typepad
+https://alexkrupp.typepad.com/sensemaking/2021/06/django-for-startup-founders-a-better-software-architecture-for-saas-startups-and-consumer-apps.html
+
+# cluster: one-petra
+http://www.bbc.co.uk/news/world-middle-east-36498234
+
+# cluster: one-pho
+https://www.seriouseats.com/30-minute-pressure-cooker-pho-ga-recipe
+
+# cluster: one-photosynthesis
+https://www.quantamagazine.org/why-are-plants-green-to-reduce-the-noise-in-photosynthesis-20200730/
+
+# cluster: one-pizza-dough
+https://github.com/hendricius/pizza-dough
+
+# cluster: one-plate-tectonics
+https://phys.org/news/2023-11-mineral-plate-tectonics-global-cooling.html
+
+# cluster: one-qr-codes
+https://feeding.cloud.geek.nz/posts/encoding-wifi-access-point-passwords-qr-code/
+
+# cluster: one-quantum-entanglement
+https://home.cern/news/news/physics/cern-scientists-find-evidence-quantum-entanglement-sheep
+
+# cluster: one-raft
+https://thesecretlivesofdata.com/raft/
+
+# cluster: one-resignation-letter
+https://www.bariweiss.com/resignation-letter
+
+# cluster: one-robot-mower
+https://myrobotmower.com/irobot-terra-robot-lawn-mower/
+
+# cluster: one-saffron
+https://en.wikipedia.org/wiki/Saffron
+
+# cluster: one-samurai-jack
+https://animationobsessive.substack.com/p/the-visual-world-of-samurai-jack
+
+# cluster: one-santorini
+https://greekreporter.com/2023/10/29/atlantis-minoan-civilisation-santorini/
+
+# cluster: one-shogun
+https://www.historytoday.com/archive/history-matters/william-adams-english-advisor-shogun
+
+# cluster: one-solar-eclipse
+https://nasaviz.gsfc.nasa.gov/12458
+
+# cluster: one-starliner
+https://www.bbc.co.uk/news/live/world-us-canada-69094213
+
+# cluster: one-stonehenge
+https://archaeology-world.com/9000-year-old-stonehenge-like-structure-found-under-lake-michigan/
+
+# cluster: one-terracotta-army
+https://www.nature.com/articles/s41598-019-40613-7
+
+# cluster: one-tiktok-ban
+https://www.cnbc.com/2025/01/17/supreme-court-rules-to-uphold-tiktok-ban.html
+
+# cluster: one-tmux
+https://blog.bugsnag.com/benefits-of-using-tmux/
+
+# cluster: one-trebuchet
+https://en.wikipedia.org/wiki/Trebuchet
+
+# cluster: one-vitamin-d
+https://www.ncbi.nlm.nih.gov/m/pubmed/28768407/
+
+# cluster: one-yellowstone
+https://www.jhnewsandguide.com/the_hole_scroll/video-biscuit-basin-geyser-explodes-sending-yellowstone-tourists-packing/article_6862fda2-4923-11ef-b5c4-abdc9bc8cd83.html
+
+# cluster: one-zelda
+https://www.zelda.com/tears-of-the-kingdom/
+
+# fails: https://ambiancecreations.org/bath-remodeling-cost-breakdown/ not_found (HTTP 404 Not Found)
+# fails: https://www.homeserve.com/en-us/blog/how-to/tile-shower blocked (HTTP 403 Forbidden)
+# fails: https://www.hgtv.com/how-to/home-improvement/how-to-install-a-shower-tile-wall blocked (HTTP 403 Forbidden)
+# fails: https://lowes.com/n/buying-guide/bathroom-vanity-buying-guide1 blocked (HTTP 403 Forbidden)
+# fails: https://www.signaturehardware.com/lc_buying_guide-bathroom-vanity connection (connection failed)
+# fails: https://www.homedepot.com/c/ab/bathroom-fans-buying-guide/9ba683603be9fa5395fab90ab995103 blocked (HTTP 403 Forbidden)
+# fails: https://www.zoro.com/resourcehub/how-to-select-a-bathroom-exhaust-fan blocked (HTTP 403 Forbidden)
+# fails: https://www.bauhaus.info/tipps-ideen/bauen-renovieren/badezimmer-renovieren blocked (HTTP 403 Forbidden)
+# fails: https://www.dummies.com/languages/german/german-all-in-one-for-dummies-cheat-sheet/ not_found (HTTP 404 Not Found)
+# fails: https://www.goethe.de/ins/ge/en/spr/kur/prf.html blocked (HTTP 403 Forbidden)
+# fails: https://de.wikipedia.org/wiki/Goethe-Zertifikat not_found (HTTP 404 Not Found)
+# fails: https://americansongwriter.com/best-digital-pianos-for-beginners/ not_found (HTTP 410 Gone)
+# fails: https://www.homedepot.com/c/ai/ideas-and-tips-for-your-raised-garden/9ba683603be9fa5395fab90da8615ba blocked (HTTP 403 Forbidden)
+# fails: https://www.bobvila.com/articles/how-to-fill-a-raised-garden-bed.md unsupported_type (unsupported content type)
+# fails: https://www.hgtv.com/gardening/gardening-tips/fill-raised-garden-bed-pictures blocked (HTTP 403 Forbidden)
+# fails: https://www.nybg.org/content/uploads/2017/03/OrganicPestControl.pdf unsupported_type (unsupported content type)
+# fails: https://reporterre.net/Tomates-aubergines-salades-comment-reussir-ses-semis blocked (HTTP 403 Forbidden)
+# fails: https://griffinfunding.com/blog/mortgage/how-much-are-closing-costs not_found (HTTP 404 Not Found)
+# fails: https://www.rocketmortgage.com/learn/home-inspection-checklist blocked (HTTP 403 Forbidden)
+# fails: http://www.limedaring.com/im-a-designer-who-learned-django-and-launched-her-first-webapp-in-6-weeks/ not_found (HTTP 404 Not Found)
+# fails: http://robert.io/blog/2013/05/22/im-writing-a-book-on-flask/ connection (DNS lookup failed)
+# fails: https://github.com/samuelcolvin/pydantic/issues/2678 not_found (HTTP 404 Not Found)
+# fails: https://www.thefortunelabs.com/knowledge/obsidian-note-taking-app/ not_found (HTTP 404 Not Found)
+# fails: https://www.fastcompany.com/90960653/why-people-are-obsessed-with-obsidian-the-indie-darling-of-notetaking-apps blocked (HTTP 403 Forbidden)
+# fails: https://www.forbes.com/sites/davidjeans/2020/04/01/buzzy-work-app-notion-hits-2-billion-valuation/ blocked (HTTP 403 Forbidden)
+# fails: https://nsirap.com/posts/067-after-obsidian-and-logseq-i-try-dendron/ connection (could not connect)
+# fails: http://antirez.com/news/133 timeout (timed out)
+# fails: https://antirez.com/news/151 timeout (timed out)
+# fails: https://redislabs.com/blog/redis-turns-10/ not_found (HTTP 404 Not Found)
+# fails: http://developer.olery.com/blog/goodbye-mongodb-hello-postgresql/ not_found (HTTP 404 Not Found)
+# fails: http://www.sarahmei.com/blog/2013/11/11/why-you-should-never-use-mongodb/ http_error (HTTP 500 Internal Server Error)
+# fails: https://www.blackmores.com.au/energy/yoga/yoga-poses-for-beginners not_found (HTTP 404 Not Found)
+# fails: https://yogawithadriene.com/wp-content/uploads/2021/06/Yoga-For-Complete-Beginners-20-Minute-Home-Yoga-Workout.en_.txt unsupported_type (unsupported content type)
+# fails: https://8fit.com/fitness/20-minute-yoga-for-beginners-at-home-routine/ not_found (HTTP 404 Not Found)
+# fails: https://www.riteaid.com/articles/meditation-101-mindfulness-for-beginners not_found (HTTP 404 Not Found)
+# fails: https://blog.usejournal.com/how-i-made-8-000-per-month-podcasting-and-why-you-probably-dont-want-to-855966a557aa connection (DNS lookup failed)
+# fails: https://about.radiopublic.com/why-podcasting-still-needs-rss-6a2779e94e96 not_found (HTTP 404 Not Found)
+# fails: https://thoughtfulcandles.com/candle-making-tips/ not_found (HTTP 404 Not Found)
+# fails: http://www.sacbee.com/news/local/crime/article209913514.html timeout (timed out)
+# fails: https://sillymodes.github.io/geargate/hobbies/electric-guitar.html not_found (HTTP 404 Not Found)
+# fails: http://www.autoblog.com/2017/07/25/toyota-long-range-fast-charging-solid-state-electric-car-ev/ blocked (HTTP 403 Forbidden)
+# fails: https://penfed.org/learn/5-proven-budgeting-strategies connection (connection failed)
+# fails: https://www.gwern.net/docs/longevity/2019-decabo.pdf unsupported_type (unsupported content type)
+# fails: https://www.washingtonpost.com/health/intermittent-fasting-works-for-many--not-only-for-weight-loss-but-also-for-heart-health/2020/06/12/11420c1c-a4d5-11ea-b619-3f9133bbb482_story.html connection (connection failed)
+# fails: http://webdemo.visionobjects.com/equation.html?locale=default connection (DNS lookup failed)
+# fails: https://www.mec.ca/en/explore/how-to-prepare-for-ski-touring blocked (HTTP 403 Forbidden)
+# fails: https://www.cbc.ca/news/canada/british-columbia/daylight-time-bc-sleep-experts-1.5342620 connection (connection failed)
+# fails: https://mixpanel.com/blog/2014/12/18/open-sourcing-our-pitch-deck-that-helped-us-get-our-865m-valuation not_found (HTTP 404 Not Found)
+# fails: https://brainbaking.com/post/2025/04/my-sourdough-starter-has-twins/ connection (connection failed)
+# fails: https://thetidepool.org/ http_error (HTTP 522 <unknown status code>)
+# fails: https://www.mdpi.com/2079-4991/14/5/463 blocked (HTTP 403 Forbidden)
+# fails: http://standardmarkdown.com/ blocked (HTTP 403 Forbidden)
+# fails: https://www.cbc.ca/news/technology/bottled-water-microplastics-1.4575045 connection (connection failed)
+# fails: https://www.historytoday.com/archive/history-matters/william-adams-english-advisor-shogun blocked (HTTP 403 Forbidden)
+# fails: https://nasaviz.gsfc.nasa.gov/12458 connection (could not connect)
+# fails: https://blog.bugsnag.com/benefits-of-using-tmux/ http_error (HTTP 500 Internal Server Error)
+
+# thin: https://is.muni.cz/el/phil/jaro2011/NJII_652/Nebensatze.pdf?lang=en 0
+# thin: https://www.instructables.com/How-to-Play-a-C-Major-Scale-on-the-Piano-for-Begin 80
+# thin: https://logseq.com/? 51
+# thin: https://www.youtube.com/watch?v=0mCsluv5FXA 204
+# thin: https://gramps-project.org 0
+# thin: https://pubmed.ncbi.nlm.nih.gov/33110154/ 153
+# thin: https://pubmed.ncbi.nlm.nih.gov/37889487/ 153
+# thin: https://www.ridestore.com/mag/ski-touring-for-beginners/ 78
+# thin: https://www.backcountry.com/explore/essentials-of-ski-touring 0
+# thin: https://velofuso.com 200
+# thin: https://www.ycombinator.com/library/8d-how-to-build-a-great-series-a-pitch-and-deck 80
+# thin: https://thesecretlivesofdata.com/raft/ 47
+# thin: https://www.zelda.com/tears-of-the-kingdom/ 5
+
+# repeats:
+https://theplanetd.com/things-to-do-in-hanoi/?utm_source=newsletter&utm_medium=email
+https://en.m.wikipedia.org/wiki/Hanoi
+https://www.sqlite.org/whentouse.html#summary
+http://antirez.com/news/151
+https://fastapi.tiangolo.com/tutorial/first-steps
+https://www.lingoda.com/blog/en/german-case/?utm_campaign=spring&fbclid=abc123
+https://www.thisoldhouse.com/bathrooms/how-to-tile-a-shower#step-3
+https://docs.djangoproject.com/en/5.2/intro/tutorial01/?from=olddocs
+https://www.bankrate.com/real-estate/first-time-homebuyer-guide/
+https://www.mindful.org/meditation-for-beginners/?utm_source=twitter

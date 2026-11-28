@@ -276,6 +276,7 @@ impl Llm for OpenAiCompatible {
             "page_summary",
             &system,
             &user,
+            &Value::Null,
             &content.as_ref().map(|c| json!(c)).map_err(|e| anyhow!("{e:#}")),
         );
         let content = content?;
@@ -315,16 +316,17 @@ pub trait Reviewer {
 }
 
 /// Environment variable naming a file that gets one JSON line per review
-/// request (prompt and reply), for experiments.
+/// request (prompt, reply schema and reply), for experiments. `tabkeeper
+/// replay` sends such lines again.
 pub const TRACE_VAR: &str = "TABKEEPER_TRACE";
 
 /// Appends the request and its outcome to the trace file, if one is set.
 /// Tracing never fails a request.
-fn trace(name: &str, system: &str, user: &str, result: &Result<Value>) {
+fn trace(name: &str, system: &str, user: &str, schema: &Value, result: &Result<Value>) {
     let Some(path) = std::env::var_os(TRACE_VAR) else {
         return;
     };
-    let mut line = json!({"name": name, "system": system, "user": user});
+    let mut line = json!({"name": name, "system": system, "user": user, "schema": schema});
     match result {
         Ok(reply) => line["reply"] = reply.clone(),
         Err(err) => line["error"] = json!(format!("{err:#}")),
@@ -341,8 +343,8 @@ fn trace(name: &str, system: &str, user: &str, result: &Result<Value>) {
 
 impl Reviewer for OpenAiCompatible {
     async fn ask_json(&self, system: &str, user: &str, name: &str, schema: Value) -> Result<Value> {
-        let result = self.ask_json_once(system, user, name, schema).await;
-        trace(name, system, user, &result);
+        let result = self.ask_json_once(system, user, name, schema.clone()).await;
+        trace(name, system, user, &schema, &result);
         result
     }
 

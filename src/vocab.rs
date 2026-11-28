@@ -48,6 +48,50 @@ pub struct Settings {
     /// this alike to its own (cosine similarity of their mean page vectors),
     /// as belonging to one interest.
     pub umbrella_similarity: f32,
+    /// Changes being tried out, all off by default.
+    pub trial: Trial,
+}
+
+/// Changes to the review that are being tried out. They are off unless named
+/// in the TABKEEPER_TRIAL environment variable, separated by commas.
+#[derive(Debug, Clone, Default)]
+pub struct Trial {
+    /// The review doesn't read the tags the import gave: page vectors are
+    /// made from the title and summary alone, no import tag starts the
+    /// vocabulary, and naming a cluster shows each page's title and the
+    /// first sentence of its summary (`no_import_tags`).
+    pub no_import_tags: bool,
+    /// One-word tags aren't checked for several meanings, before or after
+    /// the pages are tagged (`no_meanings`).
+    pub no_meanings: bool,
+    /// Clusters are named in one pass, at `cluster_similarity`, without the
+    /// tighter first pass (`one_pass`).
+    pub one_pass: bool,
+}
+
+/// Environment variable naming the trials to switch on.
+pub const TRIAL_VAR: &str = "TABKEEPER_TRIAL";
+
+impl Trial {
+    /// The trials named in TABKEEPER_TRIAL.
+    pub fn from_env() -> Result<Self> {
+        Self::parse(&std::env::var(TRIAL_VAR).unwrap_or_default())
+    }
+
+    /// The trials named in `names`, separated by commas; an unknown name is
+    /// an error, so a misspelt one doesn't quietly run the review unchanged.
+    fn parse(names: &str) -> Result<Self> {
+        let mut trial = Trial::default();
+        for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            match name {
+                "no_import_tags" => trial.no_import_tags = true,
+                "no_meanings" => trial.no_meanings = true,
+                "one_pass" => trial.one_pass = true,
+                _ => anyhow::bail!("{TRIAL_VAR} names an unknown trial: {name}"),
+            }
+        }
+        Ok(trial)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +211,29 @@ const TAG_KIND_SYSTEM: &str = "You look at one tag of a personal archive of web 
 - other: anything else, such as a place, a trip, a hobby, a sport, gear, a project or a subject.
 
 Reply with a JSON object: {\"kind\": \"software\", \"name\": \"the program's name, or empty\"}.";
+
+/// The current system prompt of a review request, by the request's name,
+/// for `tabkeeper replay`. `None` for a request whose prompt is made for
+/// each word (the meanings check's referent and comparison) or isn't part of
+/// the vocabulary review.
+pub fn system_prompt(name: &str, max_tags: usize) -> Option<String> {
+    let prompt = match name {
+        "cluster_tag" => CLUSTER_SYSTEM,
+        "page_tags" => return Some(classify_system(max_tags)),
+        "tag_check" => CHECK_SYSTEM,
+        "tag_umbrella_pair" => UMBRELLA_PAIR_SYSTEM,
+        "tag_umbrella" => UMBRELLA_NAME_SYSTEM,
+        "tag_kind" => TAG_KIND_SYSTEM,
+        "tag_meanings" => meanings::REASONED,
+        _ => return None,
+    };
+    Some(prompt.to_string())
+}
+
+/// The classification prompt (Prompt 4) for pages of at most `max_tags` tags.
+fn classify_system(max_tags: usize) -> String {
+    CLASSIFY_SYSTEM.replace("{max}", &max_tags.to_string())
+}
 
 #[derive(Deserialize)]
 struct TagKindReply {
@@ -466,8 +533,10 @@ fn qualified_name(
     normalize_name(&format!("{prefix}{}", qualifier.join("-")))
 }
 
-fn page_line(page: &AnalyzedPage) -> String {
-    if page.topics.is_empty() {
+fn page_line(page: &AnalyzedPage, trial: &Trial) -> String {
+    if trial.no_import_tags {
+        format!("{}: {}", page.title, meanings::first_sentence(&page.summary))
+    } else if page.topics.is_empty() {
         page.title.clone()
     } else {
         let names: Vec<&str> = page.topics.iter().map(|(name, _)| name.as_str()).collect();
@@ -783,10 +852,14 @@ async fn name_cluster<R: Reviewer>(
         }
     );
     for (i, page) in sample.iter().enumerate() {
-        user.push_str(&format!("{}. {}\n", i + 1, page_line(page)));
+        user.push_str(&format!("{}. {}\n", i + 1, page_line(page, &settings.trial)));
     }
+    // No more page numbers than pages shown. Pages with nothing in common
+    // made `qwen3:4b` repeat one number (3, 3, 3, ...) until the token cap.
+    let mut schema = schema.clone();
+    schema["properties"]["fits"]["maxItems"] = json!(sample.len());
     let reply = match reviewer
-        .ask_json(CLUSTER_SYSTEM, &user, "cluster_tag", schema.clone())
+        .ask_json(CLUSTER_SYSTEM, &user, "cluster_tag", schema)
         .await
     {
         Ok(reply) => reply,
@@ -973,26 +1046,15 @@ async fn add_umbrellas<R: Reviewer>(
             ) {
                 continue;
             }
-            let user = format!(
-                "Tag 1: {head_line}\nTag 2: {}\n",
-                umbrella_line(other, &firsts[other], pages, vocabulary)
-            );
-            match reviewer
-                .ask_json(
-                    UMBRELLA_PAIR_SYSTEM,
-                    &user,
-                    "tag_umbrella_pair",
-                    pair_schema.clone(),
-                )
-                .await
+            let other_line = umbrella_line(other, &firsts[other], pages, vocabulary);
+            // A no is asked again the other way round: the order changes the
+            // answer. Asked both ways, the model finds 81% of the pairs that
+            // are one interest, against 66% asked once.
+            if one_interest(reviewer, &head_line, &other_line, &pair_schema, out).await
+                || one_interest(reviewer, &other_line, &head_line, &pair_schema, out).await
             {
-                Ok(reply) => {
-                    if serde_json::from_value::<UmbrellaPairReply>(reply).is_ok_and(|r| r.one_interest) {
-                        parts.push(other.to_string());
-                        done[j] = true;
-                    }
-                }
-                Err(err) => out.failed_requests.push(format!("{err:#}")),
+                parts.push(other.to_string());
+                done[j] = true;
             }
         }
         if parts.len() < 2 {
@@ -1028,8 +1090,8 @@ async fn add_umbrellas<R: Reviewer>(
             }
             // Asked with the umbrella first, the model keeps a broader
             // interest out of a narrower one (home-improvement out of
-            // kitchen-remodeling). Asked the other way round, a yes makes
-            // the group's leader the name of both.
+            // kitchen-remodeling). Asked the other way round, a yes puts the
+            // group under the umbrella, which is then named again.
             if one_interest(reviewer, &head_line, &made_line, &pair_schema, out).await {
                 joined = Some(k);
                 broader = true;
@@ -1037,49 +1099,46 @@ async fn add_umbrellas<R: Reviewer>(
             }
         }
         if let (Some(k), true) = (joined, broader) {
-            rename_umbrella(&mut made, &mut out.umbrellas, k, head, chosen, settings.max_tags);
+            // The umbrella is named again from all its parts, the new ones
+            // too. Taking the leader's name instead often named the whole
+            // interest after one part of it (wedding-dress for a wedding,
+            // kitchen-ventilation for a kitchen remodel), and later tags,
+            // asked about that name, were kept out.
+            let all = by_pages(out.umbrellas[k].1.iter().chain(&parts), &firsts);
+            let name = name_interest(
+                reviewer,
+                &all,
+                &firsts,
+                pages,
+                vocabulary,
+                locked,
+                &name_schema,
+                out,
+            )
+            .await;
+            if let Some(name) = name.filter(|n| *n != made[k].0) {
+                kept.insert(name.clone());
+                rename_umbrella(&mut made, &mut out.umbrellas, k, &name, chosen, settings.max_tags);
+            }
         }
         let umbrella = match joined {
             Some(k) => made[k].0.clone(),
-            None => {
-                // The leader first, then the others by their number of pages.
-                let mut user = String::from("Tags:\n");
-                for part in &parts {
-                    user.push_str(&format!(
-                        "- {}\n",
-                        umbrella_line(part, &firsts[part], pages, vocabulary)
-                    ));
-                }
-                let reply = match reviewer
-                    .ask_json(UMBRELLA_NAME_SYSTEM, &user, "tag_umbrella", name_schema.clone())
-                    .await
-                {
-                    Ok(reply) => reply,
-                    Err(err) => {
-                        out.failed_requests.push(format!("{err:#}"));
-                        continue;
-                    }
-                };
-                let Ok(reply) = serde_json::from_value::<UmbrellaNameReply>(reply) else {
-                    continue;
-                };
-                let Some(umbrella) = normalize_name(&reply.tag) else {
-                    continue;
-                };
-                if locked.contains(&umbrella) {
-                    continue;
-                }
-                let description = match reply.description.trim() {
-                    "" => format!("{}.", parts.join(", ")),
-                    text => text.to_string(),
-                };
-                vocabulary.entry(umbrella.clone()).or_insert(VocabTag {
-                    name: umbrella.clone(),
-                    description,
-                    pages: 0,
-                });
-                umbrella
-            }
+            // The leader first, then the others by their number of pages.
+            None => match name_interest(
+                reviewer,
+                &parts,
+                &firsts,
+                pages,
+                vocabulary,
+                locked,
+                &name_schema,
+                out,
+            )
+            .await
+            {
+                Some(umbrella) => umbrella,
+                None => continue,
+            },
         };
         kept.insert(umbrella.clone());
         for part in &parts {
@@ -1134,14 +1193,30 @@ async fn add_umbrellas<R: Reviewer>(
             let made_line = umbrella_line(&name, &made_pages, pages, vocabulary);
             let mut umbrella = name;
             if !one_interest(reviewer, &made_line, &tag_line, &pair_schema, out).await {
-                // The other way round, as for a group (step 4): a yes makes
-                // the tag the name of both (spanish-language-learning over
-                // the spanish-grammar umbrella).
+                // The other way round, as for a group (step 4): a yes puts
+                // the tag under the umbrella, which is named again from all
+                // its parts and the tag (spanish-language-learning joining the
+                // spanish-grammar umbrella).
                 if !one_interest(reviewer, &tag_line, &made_line, &pair_schema, out).await {
                     continue;
                 }
-                rename_umbrella(&mut made, &mut out.umbrellas, k, &tag, chosen, settings.max_tags);
-                umbrella = tag.clone();
+                let all = by_pages(out.umbrellas[k].1.iter().chain([&tag]), &firsts);
+                let name = name_interest(
+                    reviewer,
+                    &all,
+                    &firsts,
+                    pages,
+                    vocabulary,
+                    locked,
+                    &name_schema,
+                    out,
+                )
+                .await;
+                if let Some(name) = name.filter(|n| *n != made[k].0) {
+                    kept.insert(name.clone());
+                    rename_umbrella(&mut made, &mut out.umbrellas, k, &name, chosen, settings.max_tags);
+                }
+                umbrella = made[k].0.clone();
             }
             for &i in tag_pages {
                 if let Some(Some(tags)) = chosen.get_mut(i) {
@@ -1156,6 +1231,64 @@ async fn add_umbrellas<R: Reviewer>(
             break;
         }
     }
+}
+
+/// Tags by their number of pages, most first; ties by name.
+fn by_pages<'a>(
+    tags: impl Iterator<Item = &'a String>,
+    firsts: &BTreeMap<String, Vec<usize>>,
+) -> Vec<String> {
+    let mut tags: Vec<String> = tags.cloned().collect();
+    tags.sort_by(|a, b| firsts[b].len().cmp(&firsts[a].len()).then(a.cmp(b)));
+    tags
+}
+
+/// Asks the model for the name of the interest `parts` belong to (Prompt
+/// 4d), showing them in this order, and adds a new name to the vocabulary.
+/// None when the request fails or the name can't be used.
+#[allow(clippy::too_many_arguments)]
+async fn name_interest<R: Reviewer>(
+    reviewer: &R,
+    parts: &[String],
+    firsts: &BTreeMap<String, Vec<usize>>,
+    pages: &[AnalyzedPage],
+    vocabulary: &mut BTreeMap<String, VocabTag>,
+    locked: &HashSet<String>,
+    schema: &serde_json::Value,
+    out: &mut Retag,
+) -> Option<String> {
+    let mut user = String::from("Tags:\n");
+    for part in parts {
+        user.push_str(&format!(
+            "- {}\n",
+            umbrella_line(part, &firsts[part], pages, vocabulary)
+        ));
+    }
+    let reply = match reviewer
+        .ask_json(UMBRELLA_NAME_SYSTEM, &user, "tag_umbrella", schema.clone())
+        .await
+    {
+        Ok(reply) => reply,
+        Err(err) => {
+            out.failed_requests.push(format!("{err:#}"));
+            return None;
+        }
+    };
+    let reply = serde_json::from_value::<UmbrellaNameReply>(reply).ok()?;
+    let umbrella = normalize_name(&reply.tag)?;
+    if locked.contains(&umbrella) {
+        return None;
+    }
+    let description = match reply.description.trim() {
+        "" => format!("{}.", parts.join(", ")),
+        text => text.to_string(),
+    };
+    vocabulary.entry(umbrella.clone()).or_insert(VocabTag {
+        name: umbrella.clone(),
+        description,
+        pages: 0,
+    });
+    Some(umbrella)
 }
 
 /// Asks whether two tags are about one interest (Prompt 4c), the first as
@@ -1180,8 +1313,9 @@ async fn one_interest<R: Reviewer>(
     }
 }
 
-/// Renames umbrella `k` to `name`, a broader tag that joined it, and puts
-/// that name first on the umbrella's pages; the old name stays after it.
+/// Renames umbrella `k` to `name`, the name it was given again when a
+/// broader tag or group joined it, and puts that name first on the
+/// umbrella's pages; the old name stays after it.
 fn rename_umbrella(
     made: &mut [(String, Vec<usize>, Vec<f32>)],
     umbrellas: &mut [(String, Vec<String>)],
@@ -1233,6 +1367,9 @@ pub async fn retag<R: Reviewer, E: Embedder>(
     let texts: Vec<String> = pages
         .iter()
         .map(|p| {
+            if settings.trial.no_import_tags {
+                return format!("Title: {}\nSummary: {}", p.title, p.summary);
+            }
             let topics: Vec<&str> = p.topics.iter().map(|(name, _)| name.as_str()).collect();
             format!(
                 "Title: {}\nSummary: {}\nTopics: {}",
@@ -1284,6 +1421,9 @@ pub async fn retag<R: Reviewer, E: Embedder>(
     // Pages each vocabulary tag was made for, by index.
     let mut members: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, page) in pages.iter().enumerate() {
+        if settings.trial.no_import_tags {
+            break;
+        }
         for (tag, _) in &page.topics {
             if first_tags.contains(tag.as_str())
                 && topic_counts
@@ -1339,6 +1479,9 @@ pub async fn retag<R: Reviewer, E: Embedder>(
     // topics whose pages are less alike (investing, history).
     let mut naming = Naming::default();
     for pass in 0..2 {
+        if pass == 0 && settings.trial.one_pass {
+            continue;
+        }
         let clusters: Vec<Vec<usize>> = if pass == 0 {
             agglomerate(&page_vectors, settings.cluster_similarity + TIGHT_STEP)
         } else {
@@ -1376,7 +1519,7 @@ pub async fn retag<R: Reviewer, E: Embedder>(
     let mut same: BTreeMap<String, usize> = BTreeMap::new();
     let words: Vec<String> = vocabulary
         .values()
-        .filter(|t| !t.name.contains('-'))
+        .filter(|t| !t.name.contains('-') && !settings.trial.no_meanings)
         .map(|t| t.name.clone())
         .collect();
     for word in words {
@@ -1434,7 +1577,7 @@ pub async fn retag<R: Reviewer, E: Embedder>(
         pages.len(),
         names.len()
     ));
-    let system = CLASSIFY_SYSTEM.replace("{max}", &settings.max_tags.to_string());
+    let system = classify_system(settings.max_tags);
     let classify_schema = json!({
         "type": "object", "additionalProperties": false, "required": ["tags"],
         "properties": {"tags": {"type": "array", "items": {"type": "string"}}}
@@ -1475,7 +1618,7 @@ pub async fn retag<R: Reviewer, E: Embedder>(
     let mut retry: BTreeMap<usize, (Vec<String>, Vec<String>)> = BTreeMap::new();
     let words: Vec<String> = vocabulary
         .keys()
-        .filter(|name| !name.contains('-') && !locked.contains(*name))
+        .filter(|name| !name.contains('-') && !locked.contains(*name) && !settings.trial.no_meanings)
         .cloned()
         .collect();
     for word in words {
@@ -1811,6 +1954,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(&db, &reviewer, &no_names(), &settings, |_| {})
             .await
@@ -1864,6 +2008,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         // Pages unlike each other: each is its own group in the check.
         let pages = [
@@ -1994,6 +2139,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(&dogs_and_horses(), &reviewer, &embedder, &settings, |_| {})
             .await
@@ -2061,6 +2207,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(
             &dogs_and_horses(),
@@ -2120,6 +2267,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(
             &dogs_and_horses(),
@@ -2160,10 +2308,11 @@ mod tests {
             json!({"tags": ["horses"]}),
             // The pages are all alike, so horses is asked about as part of
             // one interest with dogs, after what each tag is about. They are
-            // two interests.
+            // two interests, both ways round.
             json!({"kind": "other", "name": ""}),
             json!({"kind": "other", "name": ""}),
             json!({"interest_1": "dogs", "interest_2": "horses", "one_interest": false}),
+            json!({"interest_1": "horses", "interest_2": "dogs", "one_interest": false}),
         ]);
         let settings = Settings {
             cluster_similarity: 0.8,
@@ -2173,6 +2322,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(&dogs_and_horses(), &reviewer, &embedder, &settings, |_| {})
             .await
@@ -2186,6 +2336,10 @@ mod tests {
             second.contains("mustang") && !second.contains("labrador"),
             "{second}"
         );
+        // Each request allows no more page numbers than it shows pages.
+        let schemas = reviewer.schemas.borrow();
+        assert_eq!(schemas[0]["properties"]["fits"]["maxItems"], 6);
+        assert_eq!(schemas[1]["properties"]["fits"]["maxItems"], 3);
         let names: Vec<&str> = out.vocabulary.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["dogs", "horses"]);
     }
@@ -2244,6 +2398,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.80,
+            trial: Trial::default(),
         }
     }
 
@@ -2409,6 +2564,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trials_are_named_and_a_misspelt_one_is_an_error() {
+        let trial = Trial::parse(" one_pass, no_meanings ,").unwrap();
+        assert!(trial.one_pass && trial.no_meanings && !trial.no_import_tags);
+        assert!(!Trial::parse("").unwrap().one_pass);
+        let err = Trial::parse("one_pas").unwrap_err();
+        assert!(format!("{err:#}").contains("one_pas"));
+    }
+
+    #[test]
+    fn replayed_requests_get_the_current_prompt() {
+        assert!(
+            system_prompt("page_tags", 2)
+                .unwrap()
+                .contains("Pick 1 to 2 tags")
+        );
+        assert_eq!(system_prompt("tag_check", 3).as_deref(), Some(CHECK_SYSTEM));
+        assert_eq!(system_prompt("tag_referent", 3), None);
+    }
+
     #[tokio::test]
     async fn a_tag_left_out_of_every_group_joins_a_like_umbrella() {
         use crate::reconcile::tests::{FakeReviewer, archive};
@@ -2443,11 +2618,14 @@ mod tests {
         }
         let other = json!({"kind": "other", "name": ""});
         let yes = json!({"interest_1": "portugal", "interest_2": "portugal", "one_interest": true});
+        let no = json!({"interest_1": "lisbon", "interest_2": "algarve", "one_interest": false});
         replies.extend([
-            // lisbon leads: algarve, two interests; lisbon-coast, one.
+            // lisbon leads: algarve, two interests both ways round;
+            // lisbon-coast, one.
             other.clone(),
             other.clone(),
-            json!({"interest_1": "lisbon", "interest_2": "algarve", "one_interest": false}),
+            no.clone(),
+            no,
             other.clone(),
             yes.clone(),
             json!({"description": "A trip to Portugal.", "tag": "portugal"}),
@@ -2477,8 +2655,10 @@ mod tests {
         assert_eq!(out.umbrellas, vec![("portugal".to_string(), parts)]);
     }
 
-    #[tokio::test]
-    async fn a_broader_tag_joins_an_umbrella_and_names_it() {
+    /// Spanish grammar leads the subjunctive, and spanish-language-learning,
+    /// left alone, gets a no with the umbrella first and a yes the other way
+    /// round; `extra` replies follow. The review and the prompts it asked.
+    async fn broader_tag_case(settings: Settings, extra: Vec<serde_json::Value>) -> (Retag, Vec<String>) {
         use crate::reconcile::tests::{FakeReviewer, archive};
         let place = |own: usize| {
             let mut v = [0.846; 4];
@@ -2516,10 +2696,12 @@ mod tests {
         let no = json!({"interest_1": "spanish-grammar", "interest_2": "spanish-language-learning", "one_interest": false});
         let yes = json!({"interest_1": "spanish", "interest_2": "spanish", "one_interest": true});
         replies.extend([
-            // spanish-grammar leads: learning, two interests; the
-            // subjunctive, one; the umbrella keeps the leader's name.
+            // spanish-grammar leads: learning, two interests both ways
+            // round; the subjunctive, one; the umbrella keeps the leader's
+            // name.
             other.clone(),
             other.clone(),
+            no.clone(),
             no.clone(),
             other,
             yes.clone(),
@@ -2529,23 +2711,32 @@ mod tests {
             no,
             yes,
         ]);
+        replies.extend(extra);
         let reviewer = FakeReviewer::new(replies);
-        let out = retag(
-            &db,
-            &reviewer,
-            &TopicEmbedder4(topics),
-            &umbrella_settings(),
-            |_| {},
-        )
-        .await
-        .unwrap();
-        let prompts = reviewer.prompts.borrow();
-        let last = prompts.last().unwrap();
+        let out = retag(&db, &reviewer, &TopicEmbedder4(topics), &settings, |_| {})
+            .await
+            .unwrap();
+        let prompts = reviewer.prompts.borrow().clone();
+        (out, prompts)
+    }
+
+    #[tokio::test]
+    async fn a_broader_tag_joins_an_umbrella_that_is_named_again_from_all_its_parts() {
+        let named = json!({"description": "Learning Spanish.", "tag": "spanish"});
+        let (out, prompts) = broader_tag_case(umbrella_settings(), vec![named]).await;
+        let reversed = &prompts[prompts.len() - 2];
         assert!(
-            last.starts_with("Tag 1: spanish-language-learning (3 pages)"),
+            reversed.starts_with("Tag 1: spanish-language-learning (3 pages)")
+                && reversed.contains("\nTag 2: spanish-grammar (7 pages)"),
+            "{reversed}"
+        );
+        let last = prompts.last().unwrap();
+        assert!(last.starts_with("Tags:\n- spanish-grammar (4 pages)"), "{last}");
+        assert!(
+            last.contains("\n- spanish-language-learning (3 pages)")
+                && last.contains("\n- spanish-subjunctive (3 pages)"),
             "{last}"
         );
-        assert!(last.contains("\nTag 2: spanish-grammar (7 pages)"), "{last}");
         let parts = [
             "spanish-grammar",
             "spanish-subjunctive",
@@ -2553,15 +2744,8 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        assert_eq!(
-            out.umbrellas,
-            vec![("spanish-language-learning".to_string(), parts)]
-        );
-        assert!(
-            out.assignments
-                .iter()
-                .all(|(_, tags)| tags[0].0 == "spanish-language-learning")
-        );
+        assert_eq!(out.umbrellas, vec![("spanish".to_string(), parts)]);
+        assert!(out.assignments.iter().all(|(_, tags)| tags[0].0 == "spanish"));
     }
 
     #[tokio::test]
@@ -2609,11 +2793,14 @@ mod tests {
         let other = json!({"kind": "other", "name": ""});
         replies.extend([
             // lisbon leads: algarve and algarve-west, then lisbon-coast, each
-            // after what it is about.
+            // after what it is about; each no is asked again the other way
+            // round.
             other.clone(),
             other.clone(),
             no.clone(),
+            no.clone(),
             other.clone(),
+            no.clone(),
             no,
             other.clone(),
             yes.clone(),
@@ -2659,10 +2846,11 @@ mod tests {
     async fn tags_of_two_interests_get_no_umbrella() {
         use crate::reconcile::tests::FakeReviewer;
         let mut replies = lisbon_and_algarve_replies();
-        // No naming request follows a "no".
+        // A no, asked both ways round; no naming request follows.
         replies.push(json!({"kind": "other", "name": ""}));
         replies.push(json!({"kind": "other", "name": ""}));
         replies.push(json!({"interest_1": "algarve", "interest_2": "lisbon", "one_interest": false}));
+        replies.push(json!({"interest_1": "lisbon", "interest_2": "algarve", "one_interest": false}));
         let reviewer = FakeReviewer::new(replies);
         let out = retag(
             &lisbon_and_algarve(),
@@ -2674,6 +2862,13 @@ mod tests {
         .await
         .unwrap();
         assert!(out.umbrellas.is_empty());
+        let prompts = reviewer.prompts.borrow();
+        let reversed = prompts.last().unwrap();
+        assert!(
+            reversed.starts_with("Tag 1: lisbon (3 pages)")
+                && reversed.contains("\nTag 2: algarve (3 pages)"),
+            "{reversed}"
+        );
         assert_eq!(
             tags_of(&out),
             [
@@ -2780,6 +2975,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(&dogs_and_horses(), &reviewer, &embedder, &settings, |_| {})
             .await
@@ -2844,6 +3040,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(&db, &reviewer, &embedder, &settings, |_| {}).await.unwrap();
         // The first name fits four pages, the second three.
@@ -2875,6 +3072,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(&db, &reviewer, &embedder, &settings, |_| {}).await.unwrap();
         assert_eq!(out.meaning_checks, 1);
@@ -2920,6 +3118,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(&db, &reviewer, &embedder, &settings, |_| {}).await.unwrap();
         // Two pages keep chemistry; the last, with nothing else, keeps rust.
@@ -2961,6 +3160,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(&db, &reviewer, &embedder, &settings, |_| {}).await.unwrap();
         let last = reviewer.prompts.borrow().last().cloned().unwrap();
@@ -2996,6 +3196,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(&db, &reviewer, &no_names(), &settings, |_| {})
             .await
@@ -3026,6 +3227,7 @@ mod tests {
             concurrency: 1,
             umbrellas: true,
             umbrella_similarity: 0.85,
+            trial: Trial::default(),
         };
         let out = retag(&db, &reviewer, &no_names(), &settings, |_| {})
             .await

@@ -34,6 +34,8 @@ pub struct OpenAiEmbedder {
     url: String,
     model: String,
     api_key: Option<String>,
+    /// Retries after a failed request, as for chat requests (`llm.retries`).
+    retries: u32,
     usage: UsageCounter,
 }
 
@@ -54,6 +56,7 @@ impl OpenAiEmbedder {
             url: format!("{}/embeddings", base_url.trim_end_matches('/')),
             model: config.model.clone(),
             api_key,
+            retries: llm.retries,
             usage: UsageCounter::default(),
         })
     }
@@ -64,28 +67,61 @@ impl Embedder for OpenAiEmbedder {
         &self.model
     }
 
+    /// Retries connection errors, timeouts, HTTP 429 and server errors with
+    /// increasing waits, as chat requests do. One timeout under load (a busy
+    /// server loading the embeddings model) otherwise left a review without
+    /// embeddings, and so without its vocabulary step.
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        self.usage.update(|u| u.requests += 1);
-        let started = std::time::Instant::now();
-        let mut request = self
-            .client
-            .post(&self.url)
-            .json(&json!({"model": self.model, "input": texts}));
-        if let Some(key) = &self.api_key {
-            request = request.bearer_auth(key);
-        }
-        let response = request
-            .send()
-            .await
-            .with_context(|| format!("calling {}", self.url))?;
-        let status = response.status();
-        let text = response.text().await?;
-        if !status.is_success() {
-            bail!(
-                "embeddings server returned HTTP {status}: {}",
-                crate::extract::truncate_chars(text.trim(), 300)
-            );
-        }
+        let mut attempt = 0;
+        let (text, started) = loop {
+            self.usage.update(|u| u.requests += 1);
+            let started = std::time::Instant::now();
+            let mut request = self
+                .client
+                .post(&self.url)
+                .json(&json!({"model": self.model, "input": texts}));
+            if let Some(key) = &self.api_key {
+                request = request.bearer_auth(key);
+            }
+            let (error, wait) = match request.send().await {
+                Err(err) => (
+                    anyhow::Error::new(err).context(format!("calling {}", self.url)),
+                    None,
+                ),
+                Ok(response) => {
+                    let status = response.status();
+                    let wait = crate::fetch::retry_after(&response);
+                    match response.text().await {
+                        Err(err) => {
+                            let error = anyhow::Error::new(err)
+                                .context(format!("reading the response from {}", self.url));
+                            (error, wait)
+                        }
+                        Ok(text) if status.is_success() => break (text, started),
+                        Ok(text) => {
+                            let message = format!(
+                                "embeddings server returned HTTP {status}: {}",
+                                crate::extract::truncate_chars(text.trim(), 300)
+                            );
+                            if status.as_u16() != 429 && !status.is_server_error() {
+                                bail!(message);
+                            }
+                            (anyhow!(message), wait)
+                        }
+                    }
+                }
+            };
+            if attempt >= self.retries {
+                return Err(error.context(format!("gave up after {} attempts", attempt + 1)));
+            }
+            tokio::time::sleep(
+                wait.unwrap_or_else(|| crate::fetch::backoff(attempt))
+                    .min(Duration::from_secs(60)),
+            )
+            .await;
+            attempt += 1;
+            self.usage.update(|u| u.retries += 1);
+        };
         let vectors = parse_embeddings(&text, texts.len())?;
         if let Ok(value) = serde_json::from_str::<Value>(&text) {
             self.usage.update(|u| {

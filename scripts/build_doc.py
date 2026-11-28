@@ -27,6 +27,23 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MERMAID_URL = "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"
 MERMAID_SHA256 = "a43bc1afd446f9c4cc66ac5dd45d02e8d65e26fc5344ec0ef787f88d6ddb6f9e"
 ALERTS = {"note": "Note", "tip": "Tip", "important": "Important", "warning": "Warning", "caution": "Caution"}
+# HTML a document may use in its text. Any other tag outside code is most
+# likely a placeholder written without backticks, which the browser takes
+# as a real tag: a bare <title> once made the rest of the page, the diagram
+# script included, into the page's title, and no diagram was drawn.
+RAW_TAGS = {"details", "summary", "br", "sub", "sup", "kbd"}
+
+
+def check_raw_tags(text, source):
+    """Stops the build on an HTML tag in the text that isn't in RAW_TAGS."""
+    text = re.sub(r"^(```|~~~).*?^\1", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S | re.M)
+    bad = []
+    for n, line in enumerate(text.split("\n"), 1):
+        for m in re.finditer(r"</?([A-Za-z][\w-]*)(?:\s[^>]*)?/?>", re.sub(r"`+[^`]*`+", "", line)):
+            if m.group(1).lower() not in RAW_TAGS:
+                bad.append(f"  {source}:{n}: {m.group(0)}")
+    if bad:
+        sys.exit("HTML tags in the text would break the page; put them in backticks:\n" + "\n".join(bad))
 
 
 def markdown_to_html(text):
@@ -287,7 +304,9 @@ def main():
     out_dir = os.path.abspath(args.out or os.path.join(ROOT, "target", default))
     os.makedirs(out_dir, exist_ok=True)
 
-    body, title, toc = build_body(markdown_to_html(open(source).read()))
+    text = open(source).read()
+    check_raw_tags(text, os.path.relpath(source, ROOT))
+    body, title, toc = build_body(markdown_to_html(text))
     ensure_mermaid(out_dir)
     out = os.path.join(out_dir, "index.html")
     with open(out, "w") as f:

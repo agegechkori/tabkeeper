@@ -36,7 +36,7 @@ Give each group a tag for the thing its phrase refers to. Groups that refer to t
 
 Reply with a JSON object with one entry per group, in order: {\"groups\": [{\"group\": 1, \"tag\": \"lowercase-kebab-case-name\", \"description\": \"one line\"}]}.";
 
-const REASONED: &str = "A tag of a personal archive of web pages is used on the groups of pages below. Decide whether the word has one meaning in all groups or names unrelated things.
+pub(crate) const REASONED: &str = "A tag of a personal archive of web pages is used on the groups of pages below. Decide whether the word has one meaning in all groups or names unrelated things.
 
 - First, for each group, write refers_to: what the word itself refers to there, in a short phrase. A meaning is what the word itself refers to, not the subject of the pages: furniture pages about chairs, tables and beds all use furniture in one meaning; art pages about painting and sculpture all use art in one meaning.
 - Then set same_meaning. It is false only when the word names things that nothing connects except the word: bat the flying mammal and bat the baseball club; seal the animal and seal the stamp on a document; mouse the animal and mouse the computer device. Kinds, parts or aspects of one thing are one meaning: cars, bikes and ships are all vehicles.
@@ -76,7 +76,7 @@ pub enum Verdict {
     Several(Vec<(String, String, Vec<usize>)>),
 }
 
-fn first_sentence(text: &str) -> String {
+pub(crate) fn first_sentence(text: &str) -> String {
     let text = text.trim();
     match text.find(". ") {
         Some(cut) if cut < 160 => text[..=cut].to_string(),

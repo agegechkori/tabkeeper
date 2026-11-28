@@ -777,10 +777,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::db::PageResult;
 
-    /// Replies in order and records the prompts it was given.
+    /// Replies in order and records the prompts and schemas it was given.
     pub(crate) struct FakeReviewer {
         replies: RefCell<Vec<Value>>,
         pub(crate) prompts: RefCell<Vec<String>>,
+        pub(crate) schemas: RefCell<Vec<Value>>,
     }
 
     impl FakeReviewer {
@@ -788,13 +789,15 @@ pub(crate) mod tests {
             Self {
                 replies: RefCell::new(replies),
                 prompts: RefCell::default(),
+                schemas: RefCell::default(),
             }
         }
     }
 
     impl Reviewer for FakeReviewer {
-        async fn ask_json(&self, _system: &str, user: &str, _name: &str, _schema: Value) -> Result<Value> {
+        async fn ask_json(&self, _system: &str, user: &str, _name: &str, schema: Value) -> Result<Value> {
             self.prompts.borrow_mut().push(user.to_string());
+            self.schemas.borrow_mut().push(schema);
             Ok(self.replies.borrow_mut().remove(0))
         }
     }

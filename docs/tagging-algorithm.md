@@ -317,7 +317,7 @@ Pages:
 2. …
 ```
 
-The reply schema puts what the pages share first, then which pages, then the name: `{"description": "string", "fits": [integer], "tag": "string"}`.
+The reply schema puts what the pages share first, then which pages, then the name: `{"description": "string", "fits": [integer], "tag": "string"}`. `fits` takes no more numbers than there are pages shown (`maxItems`). Without that bound, `qwen3:4b` sometimes repeated one number (`3, 3, 3, …`) until the 1,500-token cap. It happened in every review of two imports, and the request failed. One case was three pages with nothing in common (home improvement, keyboards, insurance careers). The other was five history pages (the French Revolution, Napoleon, the Renaissance, the Roman Empire, the Industrial Revolution). With the bound, the first gets no name, as it should, and the second is named `history`. Neither import's score moved beyond the usual run-to-run spread: 0.90 to 0.91 on the one, 0.93 to 0.91 on the other.
 
 What the code does with the reply:
 
@@ -549,13 +549,13 @@ A big interest's pages often fall into several clusters, and each cluster gets a
 
 1. **Candidates.** Each tag that is the first tag of 3+ pages gets the mean of its pages' vectors. From the tag with the most pages down, each tag is compared with every smaller tag whose mean vector is at least 0.85 alike to its own (`umbrella_similarity`). A tag that has led, or joined an interest, isn't asked about again.
 2. **Programs stay apart (Prompt 4e).** Before its first pair, each tag is asked once what its pages are about: one program (a program, library, language or online service), a kind of software or a field, or anything else. Two different programs, or a field and a program, are never one interest, and their pair isn't asked: asked, the model files tools under their field ("javascript bundlers" for Rollup and for webpack alike). A comparison (`webpack-vs-vite`) counts as a field. A program whose pages' titles mostly name the other program counts as a part of it and goes to the pair question (`gdscript`, whose pages name Godot). Two names are one program when all the words of one are in the other (`airflow` and `apache-airflow`).
-3. **One pair at a time (Prompt 4c).** The model names the interest each tag's pages are about, then says whether the two are the same interest. Being alike isn't enough: neighbouring interests are as alike as two parts of one (on the development set, `sailing` and `surfing` 0.88; `sailing` and `sailing-knots` 0.92).
-4. **An earlier umbrella first.** If at least one tag joined, and an umbrella made before is almost as alike (its pages' mean vector at least 0.80, 0.05 below `umbrella_similarity`), the group's leader is first asked about with that umbrella (Prompt 4c, the umbrella as tag 1, with step 2 first). A yes puts the group under that umbrella: a trip's second group of places joins `portugal` instead of becoming `portugal-travel`. A no is asked once more the other way round, with the leader as tag 1, because the model keeps a broader interest out of a narrower one asked first (`home-improvement` out of `kitchen-remodeling`). A yes then puts both under the leader's name.
+3. **One pair at a time (Prompt 4c).** The model names the interest each tag's pages are about, then says whether the two are the same interest. Being alike isn't enough: neighbouring interests are as alike as two parts of one (on the development set, `sailing` and `surfing` 0.88; `sailing` and `sailing-knots` 0.92). A no is asked again the other way round, since the order changes the answer: asked both ways, `qwen3:4b` finds 81% of the pairs that are one interest, and asked once, 66%, with no wrong yes either way (11.12).
+4. **An earlier umbrella first.** If at least one tag joined, and an umbrella made before is almost as alike (its pages' mean vector at least 0.80, 0.05 below `umbrella_similarity`), the group's leader is first asked about with that umbrella (Prompt 4c, the umbrella as tag 1, with step 2 first). A yes puts the group under that umbrella: a trip's second group of places joins `portugal` instead of becoming `portugal-travel`. A no is asked once more the other way round, with the leader as tag 1, because the model keeps a broader interest out of a narrower one asked first (`home-improvement` out of `kitchen-remodeling`). A yes then puts the group under the umbrella, and the umbrella is named again from all its parts (Prompt 4d). Taking the leader's name instead, as the review did until 11.12, often named the whole interest after one of its parts: `wedding-dress` for a wedding, `kitchen-ventilation` for a kitchen remodel, `city-guide` for a trip to Portugal. Later tags, asked about that name, were then kept out.
 5. **A name (Prompt 4d).** Otherwise the model names the interest from all its tags, the biggest first. It can keep one of their names.
 6. **First on the pages.** A page whose first tag is one of the parts gets the interest's tag first, then its own tags, at most 3 in all.
-7. **A tag left alone.** When all groups are made, each tag that joined none, including one with no alike tag to ask about, is asked about with every umbrella whose pages are almost as alike (0.80), the most alike first, as in step 4. It joins the first that says yes, and its pages get that umbrella first. Here too a no is asked again the other way round, and a yes gives the umbrella the tag's name (`spanish-language-learning` over the `spanish-grammar` umbrella). Asked about two parts of one interest, the model names each part's own topic and answers no (`lisbon` and `algarve`, `spanish-grammar` and `spanish-language-learning`); asked about an umbrella over several parts, it sees the whole interest.
+7. **A tag left alone.** When all groups are made, each tag that joined none, including one with no alike tag to ask about, is asked about with every umbrella whose pages are almost as alike (0.80), the most alike first, as in step 4. It joins the first that says yes, and its pages get that umbrella first. Here too a no is asked again the other way round, and after a yes the umbrella is named again from all its parts and the tag (`spanish-language-learning` joining the `spanish-grammar` umbrella). Asked about two parts of one interest, the model names each part's own topic and answers no (`lisbon` and `algarve`, `spanish-grammar` and `spanish-language-learning`); asked about an umbrella over several parts, it sees the whole interest.
 
-A review of the sets of 150–200 pages asks what 2–20 tags are about and 1–13 pairs, and names up to 5 interests; on the realistic set of 500 it asks about some 40 tags and 45 pairs, and names about 8. It takes up to 10% longer. Section 11.11 has the results.
+A review of the sets of 140–210 pages asks what 4–29 tags are about and 2–47 pairs, and names up to 7 interests: 2–24% of its requests. On the realistic set of 500 pages it asks about some 50 tags and 120–170 pairs, and names 6–9 interests: a quarter of its requests. The pair prompts are short, so the share of the time is smaller. Sections 11.11 and 11.12 have the results.
 
 #### Prompt 4c: one interest or two? (`tag_umbrella_pair`)
 
@@ -732,9 +732,11 @@ User message: `Tag: {tag}`, then `Pages with this tag:` and `- page {id}: {title
 |---|---|---|
 | `scripts/cluster_urls.txt` ("old set") | 141 in 27 topic clusters | Tag sharing; words with several meanings spread over clusters (rust, python, java, go, apple, jaguar, mercury). The prompts were tuned on it. |
 | `scripts/holdout_urls.txt` ("held-out set") | 150: 111 in 27 topics of 3+ pages, 39 on topics of 1–2 pages | Topics the prompts never saw, and a long tail like a real archive's. |
-| `scripts/realistic_urls.txt` ("realistic set") | 501 in 152 topics: 26 of 5–44 pages, 25 pairs and 101 single pages. 53 are expected not to load. | One person's tabs: a few big interests with subtopics, a long tail, pages in other languages, pages that fail to load, and 13 repeated URLs. No prompt is tuned on it. See `docs/realistic-test-set.md`. |
+| `scripts/realistic_urls.txt` ("realistic set") | 501 in 152 topics: 26 of 5–44 pages, 25 pairs and 101 single pages. 53 are expected not to load. | One person's tabs: a few big interests with subtopics, a long tail, pages in other languages, pages that fail to load, and 13 repeated URLs. It was meant as a test set only, but two changes to the umbrella step (11.11) were designed from its failures, so it is now a development set. See `docs/realistic-test-set.md`. |
+| `scripts/dev_urls.txt` ("development set") | 207 in 33 topics | Big interests with parts, and groups of tools of one kind that must stay apart; built to tune the umbrella step (11.11). |
+| `scripts/sealed_urls.txt` ("sealed set") | 498 in 125 topics: 32 of 6–40 pages, 20 pairs and 73 single pages. 56 don't load. | Shaped like the realistic set, on topics no other set or prompt uses. Its reviews are scored in totals only and never read, so it stays a test of archives the review hasn't seen. See `docs/sealed-test-set.md`. |
 
-Each set has two imports, and a change is measured by reviewing both. Where a result gives one number for a set, it is the mean of the two reviews, and the brackets give each review's own value.
+Until 2026-11-16 each set had two imports, and a change was measured by reviewing both. Where a result gives one number for a set, it is the mean of the two reviews, and the brackets give each review's own value. Since then each set has five imports (the sealed set three), because one import can move F1 by 0.02–0.03 on its own (11.12).
 
 ### 9.1 First-tag pairwise F1
 
@@ -757,6 +759,7 @@ Tag names don't matter, only which pages share a first tag. Merging two topics u
 - **Coverage** is the share of all pages, the long tail included, that have any tag.
 - **Collisions** count first tags on pages of two topics that use one word in different meanings, as the labels list them (`# ambiguous:` lines), such as `apache-kafka` on a Franz Kafka page.
 - **Agreement** compares two reviews with each other the way F1 compares a review with the labels. Of the page pairs that share a first tag in one review, it asks how many also share one in the other: it is the pairwise F1 of the two first-tag groupings. It covers every labeled page that loaded, the 1–2-page topics too. A review gives the same tags every time for the same import (11.5), so agreement compares the reviews of a set's two imports. It shows how much the result depends on how the pages happened to be imported.
+- **Page-weighted F1** (B-cubed) gives every page the same weight. A page's precision is the share of the pages with its first tag that are on its topic, and its recall the share of its topic's pages that have its first tag; an untagged page counts as a group of its own. Pairwise F1 counts pairs, so a 40-page topic weighs about 250 times as much as a 3-page one, and a few big topics decide it. The two scores usually move together; when they don't, the change is in the big topics or the small ones.
 - **Cluster share**, an older measure from `compare_trees.py`, is for each topic the share of its pages that have its most common tag.
 
 The realistic set adds an F1 over groups of related topics (coarse F1), how pages in other languages and thin pages fare, and how many repeated URLs the import folded. See `docs/realistic-test-set.md`.
@@ -1086,6 +1089,138 @@ Portugal is now one tag in both runs (all 39 of its tagged pages), and Spanish i
 
 Kitchen renovation is now one tag in both runs (`home-improvement`, on 29 and 32 of its 34 tagged pages), and so is Spanish (23 and 25 of 25). Precision is 0.99 and 0.96 (0.99 and 0.97 before), no topic is lost, and no tag is put on two meanings of a word. The two runs agree on 0.84 (0.80). The realistic set's mean F1 is now 0.89, against 0.47 before umbrella tags and a ceiling of 0.98.
 
+### 11.12 A critical review: measuring each step, and what each part earns
+
+On 2026-11-16 the review was looked at critically, for three questions: can it be improved, can it be simplified, and does it work as well with other models? Four weaknesses came first:
+
+- **The test set had been used for tuning.** The two latest umbrella changes (11.11) were designed from the realistic set's failures, so its score no longer says how the review does on archives it hasn't seen.
+- **The measurement was thin.** Two imports per set, and one import can move F1 by 0.02–0.03 on its own. Pairwise F1 is decided by the five or six biggest topics.
+- **Model-specific patches.** The umbrella step had grown checks for `qwen3:4b`'s habits (a program's titles, comparisons, asking the other way round), and `qwen3.5` models did worse with the same prompts (11.10).
+- **A full review is the only test.** It takes 5–15 minutes per import and says only how the tags came out, not which step went wrong.
+
+#### What changed in the measurement
+
+- **Five imports per set** (`target/experiments/run_battery.sh`, `score_sets.py`), with the mean, the range and the agreement over all pairs of imports.
+- **A page-weighted F1** next to the pairwise one (9.2).
+- **A sealed test set** of 498 pages (`docs/sealed-test-set.md`), gathered on topics no other set uses and scored in totals only.
+- **Tests of each step** (`scripts/step_bench.py`). The review's requests are recorded with their reply schemas, and `tabkeeper replay` sends them again with the current prompts and any model. The answers come from the labels: a tag stands for a topic when 80% of its labeled pages are on it. 1,808 cases from eight reviews of the four labeled sets take about 30 minutes with `qwen3:4b`, against hours for full reviews, and say which step a model or a prompt gets wrong. What a tag is about (Prompt 4e) is labeled by hand in `scripts/step_cases/kinds.tsv`. A sixth step, `broad`, came later, after a reworded pair question passed these tests and failed end to end (below). It has 514 cases, from reviews by three models.
+- **Reviews that failed without saying so.** With several models loaded at once, a request can time out and change the vocabulary, so a review with a failed request is run again (`run_queue10.sh`). One review's first embeddings request timed out. It then kept the import's tags and still finished without an error, scoring 0.22 instead of about 0.92. Embeddings requests are now retried like chat requests: on a timeout, a lost connection, HTTP 429 or a server error, up to `llm.retries` times.
+
+| Step | What is measured | `qwen3:4b` |
+|---|---|---|
+| A page's tags (Prompt 4), 460 pages | its topic's tag first, when one is offered | 94% (another topic's tag: 0%) |
+| | `none`, when no tag of its topic is offered | 48% |
+| One tag, yes or no (Prompt 4b), 716 questions | yes to a tag of the page's topic; to another topic's | 94%; 4% |
+| One interest or two (Prompt 4c), 147 pairs | yes to one interest; to two | 66%; 0% |
+| | the same answer both ways round | 84% |
+| What a tag is about (Prompt 4e), 178 tags | right for one program; a field; anything else | 88%; 14%; 98% |
+| Naming a cluster (Prompt 2), 160 clusters | the name fits the topic's pages; other topics' pages | 97%; 0% |
+| | an existing tag of the topic used again | 83% |
+
+The pair question never said yes to two different interests, but it missed a third of the pairs that are one interest. Asked both ways round, it finds 81% of them, still with no wrong yes: the order effect behind 11.11's last change is general, not a property of two topics. The kind question calls most fields programs (12 of 14). That matters less than it looks, since two different programs are kept apart too.
+
+#### Other models, step by step
+
+The same cases, replayed with `qwen3.5` at 4B and 9B (`step_bench.py compare`):
+
+| Step | `qwen3:4b` | `qwen3.5:4b` | `qwen3.5:9b` |
+|---|---|---|---|
+| A page's tags: its topic's tag first; another topic's | 94%; 0% | 92%; 0% | 94%; 1% |
+| One tag, yes or no: yes to its topic's tag; to another's | 94%; 4% | 94%; 4% | 95%; 4% |
+| **One interest or two: yes to one interest** | **66%** | **60%** | **40%** |
+| … yes at least one way round; yes to two interests | 81%; 0% | 72%; 0% | 57%; 0% |
+| … a broad tag and a topic outside it (`broad`, 257 pairs): yes at least one way round | 6% | 5% | 1% |
+| What a tag is about: right for a program; a field | 88%; 14% | 96%; 14% | 96%; 7% |
+| Naming a cluster: fits its topic's pages; others' | 97%; 0% | 99%; 1% | 99%; 0% |
+
+Four of the five steps carry over: the newer models tag pages, check tags, name clusters and spot programs as well as `qwen3:4b` or better. The pair question doesn't. The 9B model finds two thirds as many of the real pairs as `qwen3:4b`, which is most of why it did worse end to end (11.10), and none of the three ever says yes to two interests. Asked to name each tag's interest first, it names each tag's own subject (`Lisbon travel` and `Algarve travel`, `wedding planning` and `wedding dress selection`) and compares the names; it says no even to `portugal` and `algarve`, which the prompt's own rule calls one interest.
+
+#### The pair question, reworded
+
+Five rewordings of the pair question were replayed on the same pairs, each case with its own prompt (`replay --recorded-prompts`). A pair counts as found when either order gets a yes, as in the umbrella step. Each cell gives the real pairs found, of 74, then the pairs of two interests called one, of 73:
+
+| Pair question (Prompt 4c) | `qwen3:4b` | `qwen3.5:4b` | `qwen3.5:9b` |
+|---|---|---|---|
+| As it is: one interest, true or false | 60; **0** | 53; **0** | 42; **0** |
+| B: name the whole interest the pages were saved for | 57; 4 | 62; 2 | 42; 0 |
+| D: one sentence more: true when one interest is a part of the other, even if named differently | 48; 0 | | 55; 1 |
+| C: three answers: same, part or different | 60; 1 | | **73**; 13 |
+| E: four answers: same, part, siblings (two interests of one field) or different | **64**; 5 | 59; 1 | 70; 7 |
+| E2: E, and a field and a topic in it are siblings, never parts | 58; 6 | | 65; 2 |
+
+- **No wording wins for all three models.** Each moves every model the same way: a wording that lets the 9B find its pairs makes `qwen3:4b` say yes to neighbours too. The models differ in where they draw the line, not in what confuses them.
+- **The 9B's wrong yeses under C were neighbours it called parts of one field:** woodworking of home improvement, wood finishes of a kitchen remodel, watercolour of urban sketching. C's own rule invited it: "both are parts of one trip, project or hobby". A fourth answer for two interests of one field (E) took most of them. 113 of its 146 answers on pairs of two interests were siblings.
+- **The wrong yeses left are borderline even for a person:** wood finishes and a kitchen remodel, home automation and a home network, knee pain and strength training, bird conservation and wildlife conservation.
+- **E failed end to end and was taken out again.** It did what it was meant to on the 9B's own import of the realistic set: F1 rose from 0.63 to 0.80, with precision 0.96. But on the 9B's own import of the old set, F1 fell from 0.80 to 0.38: precision 0.25, ten topics lost. The 9B's own tags include fields: `programming`, `science`, `plants`. E's "part" took topics for parts of those fields. `python`, `rust` and `machine-learning` joined `programming`, and `bread`, `snakes`, fish and planets joined `science`. The 9B said yes to one pair in that review with the wording as it is, and to eleven with E.
+- **The tests above missed it.** Their pairs came from `qwen3:4b`'s reviews, and only from tags that stand for one topic. A new step, `broad`, asks about a broad tag and a tag of a topic outside it. Its 257 pairs come from reviews by all three models, and a yes is always wrong. As it is, `qwen3:4b` says yes to 16 of them and the 9B to 3; with E, 46 and 55; with E2 (below), 34 and 36. `qwen3:4b`'s 16 are about vague tags from the other models' reviews (`software-development`, `tutorial`, `programming`), none from its own.
+- **A rule against it didn't hold.** E2 adds that a field and a topic in it are siblings, never parts, with examples of its own (archery and sports, orchids and botany). The 9B still called `python` a part of `programming` and `fruit-trees` a part of `plants`, and `qwen3:4b` did worse on every count. Offered "part", a bigger model reads it as a taxonomy.
+- **The pair question stays as it is.** It costs the 9B recall on the realistic set: F1 0.63 and 0.68 on its own two imports, against 0.83 on average for `qwen3:4b`'s. But every wording that gave the recall back joined topics into broad tags.
+
+#### What each part earns
+
+Each part was switched off in turn, on `qwen3:4b`'s own imports. The switches stay in the code for trying other models (`TABKEEPER_TRIAL=no_import_tags`, `no_meanings` or `one_pass`; `vocab::Trial`). The three changes that failed were taken out again: asking yes or no first, the reworded pair question E above, and the one loop below.
+
+| Mean F1 | Development (5 imports) | Held-out | Old set | Realistic |
+|---|---|---|---|---|
+| The review as it is | **0.922** | 0.954 | **0.907** | **0.890** |
+| Without the import tags: vectors from the title and summary, no seeds, naming without the pages' tags | 0.879 (11 topics lost, 4 collisions) | **0.964** | 0.863 | 0.825 |
+| Without the meanings check (5.4, 5.6) | | 0.924 (3 lost) | 0.842 (4 lost) | 0.897 (one import) |
+| One clustering pass instead of two (5.3) | 0.905 (10 lost) | 0.843 (6 lost) | 0.864 (4 lost) | |
+| Yes or no about the cluster's tag before picking from the list | 0.842 (two imports; 0.926 as it is) | | | |
+
+- **The import tags earn their place.** Without them every set but the held-out one got worse. They also tie the review to the import model's way of tagging, which 11.10's end-to-end run showed costs something with other models, but removing them costs more.
+- **The meanings check earns its place** on the sets with ambiguous words, the old and held-out sets.
+- **The second clustering pass earns its place** everywhere it was tried.
+- **Asking yes or no first failed.** A cluster that spans several tools of one kind gets a broad name (`javascript-bundling`), and asked about that name alone, pages said yes 177 times out of 183, so the tools merged. Picking from the 8 nearest tags is what keeps them apart.
+
+#### The umbrella step in one loop
+
+The umbrella step (5.7) works in three passes: tags are grouped around the biggest, then groups join earlier umbrellas, then tags left out of every group join an umbrella. One loop was tried in their place. From the tag with the most pages down, each tag is asked about the interests made so far, the most alike first, and joins the first it is one interest with, or starts one of its own. The questions are the same; only the order changes.
+
+| Mean F1 | Development (5 imports) | Held-out | Old set | Realistic |
+|---|---|---|---|---|
+| Three passes, as it is | **0.922** | 0.954 | 0.907 | **0.890** |
+| One loop | 0.905 | 0.954 | 0.898 | 0.758 |
+| One loop, every no asked again the other way round | 0.907 | 0.954 | **0.910** | 0.790 |
+
+Precision moved by 0.01 at most; the loss is in recall. In one loop, a tag is asked about each interest only once, as the interest is when the tag's turn comes, which is often a single tag, smaller than what it grows into. The three passes ask again once the interests have grown, showing the umbrella's name and all its pages, and a grown interest gets the yes. In the realistic set's first import, `algarve` got a no about `lisbon-travel`, then a yes about the umbrella `portugal` (24 pages). The pair question almost never says yes to two interests (above), so asking again costs little precision. The realistic set favours the three passes, since their last two changes were made from its failures, but the development set prefers them too. The three passes stay.
+
+#### What the umbrella step costs
+
+On the realistic set the umbrella step makes a quarter of a review's requests. In the first import that's 206 of 818: 149 pair questions, 50 questions about what a tag is about, and 7 names. Only 18 of the pair questions got a yes. Three umbrellas took half of them:
+- `woodworking` was in 40 and got one yes;
+- `mechanical-keyboards` was in 20 and got three;
+- `fermentation` was in 16 and got one.
+
+A big umbrella's pages point many ways, so their mean vector is alike to much of the archive, and the last pass asks it about tags it has nothing to do with (`woodworking` about `puzzles`, the kitchen umbrella about `postgresql`). Comparing a lone tag with the umbrella's nearest part, instead of with the mean of all its pages, would ask fewer questions. This is untested. The pair prompts are short, so the time saved would be smaller than the share of requests.
+
+#### Asking both ways and naming again: the final battery
+
+Two changes came from reading traces of the development and realistic sets, and were tested on five imports of every set:
+- **Asking both ways.** A no about two single tags is asked again the other way round, as it already was for an umbrella. The step tests showed the order effect is general (above).
+- **Naming again.** After a yes asked the other way round, the umbrella is named from all its parts (Prompt 4d). It no longer takes the name of the tag or group that joined. That rule had named a wedding after its dress (`wedding-dress`), a kitchen remodel after its range hood (`kitchen-ventilation`), and a trip to Portugal `city-guide`. Later tags, asked about those names, were kept out.
+
+| Mean F1 (page-weighted) | Development | Held-out | Old set | Realistic | Sealed, 3 imports |
+|---|---|---|---|---|---|
+| Before (1313f33) | 0.922 (0.925) | 0.957 (0.970) | **0.895** (0.927) | 0.832 (0.858) | 0.778 (0.823) |
+| Both changes | **0.926** (0.928) | 0.957 (0.970) | 0.888 (0.923) | **0.863** (0.877) | **0.810** (0.841) |
+
+- **The sealed set agrees.** All three of its imports scored higher, and recall rose from 0.66 to 0.71 with precision unchanged at 0.95. Only these totals were looked at, as the seal requires.
+- **On the realistic set, recall rose from 0.74 to 0.79**, with precision unchanged at 0.96. The weakest imports gained most. In the third, the umbrellas became `portugal` and `kitchen` instead of `city-guide` and `kitchen-ventilation`, and F1 rose from 0.75 to 0.84.
+- **Elsewhere little moved.** The held-out set's reviews didn't change at all. Of the development set's five imports, one changed: the wedding, from 0.905 to 0.928.
+- **The old set's two lower imports have no umbrella at all.** They are the two whose history pages failed to get a name before, at the 1,500-token cap (Prompt 2). Named now, `history` also comes first on pages about the history of jazz, blues, chess and backgammon.
+- **The code with both changes built in repeats the battery,** which ran them as switches. On one development import, its tags were the same as the battery's, page for page.
+
+With the same code, each model reviewing its own imports:
+
+| Mean F1 | `qwen3:4b` (5 imports) | `qwen3.5:4b` (2) | `qwen3.5:9b` (2) |
+|---|---|---|---|
+| Held-out | **0.957** | 0.747 | 0.942 |
+| Old set | **0.888** | 0.811 | 0.806 |
+| Realistic | **0.863** | 0.733 | 0.668 |
+
+The two changes hardly move the 3.5 models, which say yes to few pairs either way. The 9B's gap on the realistic set is the pair question's (above). `qwen3.5:4b`'s on the held-out set comes from its own import's tags (precision 0.67), not from the umbrella step: its reviews there were the same with and without the changes.
+
 ### Already tried, and not worth repeating
 
 These were measured on the test sets and didn't help, or made things worse:
@@ -1100,6 +1235,7 @@ These were measured on the test sets and didn't help, or made things worse:
 - A third import tag per page (section 4).
 - `nomic-embed-text`'s `clustering: ` prefix, and `qwen3-embedding:0.6b` (11.4).
 - `qwen3.5` at 2B (`q4_K_M`, `Q5_K_M`, `q8_0`), 4B and 9B in place of `qwen3:4b`, as the reviewer and end to end with the umbrella step, and a naming rule that also says what's too broad (11.10).
+- Without import tags in the review (vectors, seeds and naming), one clustering pass, no meanings check, a yes/no question before classifying, and the umbrella step in one loop instead of three passes (11.12).
 - For umbrella tags: one question about a whole group of alike tags (it names a field), a reason before the yes or no (it finds a shared theme), average-linkage groups (they leave parts out), the names of earlier umbrellas shown when naming (other names drift), a naming rule to call a tool by its name (names change everywhere), and a pair rule for a tool and its kind (no effect) (11.11).
 
 ## 12. Results after the changes
@@ -1159,7 +1295,7 @@ Two ideas did carry over, in a form where the model decides:
 - **Attaching outliers to a topic** became the yes/no rescue (11.2). Instead of the nearest topic by similarity, which can't tell a wrong tag from a weak right one, the model is asked about the tag of the page's cluster. Lost topics went to 0.
 
 Not tried yet:
-- **c-TF-IDF keywords as tag descriptions.** A tag the import model gave no description is still described as "first used for: <title>", and the classifier relies on descriptions. Keywords such as *library, asyncio, classes, programming* for `python` would describe it at no cost.
+- **c-TF-IDF keywords as tag descriptions.** A tag the import model gave no description is still described as `first used for: <title>`, and the classifier relies on descriptions. Keywords such as *library, asyncio, classes, programming* for `python` would describe it at no cost.
 - **Keywords and representative pages for naming.** The naming prompt shows a cluster's first 10 pages; BERTopic shows keywords and the documents that best represent the cluster.
 - **A bottom-up hierarchy.** The planned umbrella step is close to it: candidate groups come from tags whose pages are alike, and the model judges each group. The lesson above applies there too. On the old set, two tags of one topic (`houseplants` and `orchard`, 0.89) are no more alike than two tags of different topics (`fruits` and `houseplants`, 0.88), so the vectors can only propose the groups.
 
