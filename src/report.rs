@@ -121,6 +121,8 @@ pub struct TagCounts {
     pub new_this_run: usize,
     pub used_once: usize,
     pub untagged_pages: usize,
+    /// Pages imported without tags, which the next tag review tags first.
+    pub waiting_for_tags: usize,
     /// (tag, pages), most used first.
     pub top: Vec<(String, usize)>,
 }
@@ -134,11 +136,24 @@ pub struct FailedPage {
     pub error: String,
 }
 
-/// What `build` needs to know about the run besides the database.
+/// The tag review's first step when pages were imported without tags:
+/// tagging them from their titles and summaries, with the `[llm]` model.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaggingReport {
+    pub model: String,
+    pub usage: StageUsage,
+    pub tagged: usize,
+    /// Pages the model couldn't tag; they go on without tags.
+    pub failed: usize,
+}
+
 /// What the tag review proposed and what was applied.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReviewReport {
+    /// Pages imported without tags that the review tagged first.
+    pub tagging: Option<TaggingReport>,
     pub model: String,
     pub usage: StageUsage,
     /// Embedding requests the review made: missing vectors and tag names.
@@ -203,6 +218,22 @@ impl ReviewReport {
 
     /// One line for the end of a run or `revise-tags`.
     pub fn line(&self) -> String {
+        let review = self.review_line();
+        match self.tagging.as_ref().filter(|t| t.tagged + t.failed > 0) {
+            Some(t) if t.failed > 0 => format!(
+                "{} tagged from their titles and summaries ({} couldn't be) · {review}",
+                crate::reconcile::count(t.tagged, "page", "pages"),
+                t.failed
+            ),
+            Some(t) => format!(
+                "{} tagged from their titles and summaries · {review}",
+                crate::reconcile::count(t.tagged, "page", "pages")
+            ),
+            None => review,
+        }
+    }
+
+    fn review_line(&self) -> String {
         if let Some(error) = &self.error {
             return format!("the tag review failed ({error}); run `tabkeeper revise-tags` to try again");
         }
@@ -348,7 +379,11 @@ pub async fn build(db: &Db, ctx: &RunContext<'_>) -> Result<Report> {
                 + embed_tokens as f64 * config.embeddings.price_per_mtok / 1e6
                 // The tag review is priced like the summaries.
                 + ctx.review.as_ref().map_or(0.0, |r| {
-                    prices.cost(r.usage.input_tokens, r.usage.output_tokens)
+                    let tagging = r.tagging.as_ref().map_or(0.0, |t| {
+                        prices.cost(t.usage.input_tokens, t.usage.output_tokens)
+                    });
+                    tagging
+                        + prices.cost(r.usage.input_tokens, r.usage.output_tokens)
                         + r.embed_usage.input_tokens as f64 * config.embeddings.price_per_mtok / 1e6
                 }),
         )
@@ -402,6 +437,7 @@ pub async fn build(db: &Db, ctx: &RunContext<'_>) -> Result<Report> {
             new_this_run: db.tags_created_since(ctx.started_at)?,
             used_once: topic.iter().filter(|t| t.direct == 1).count(),
             untagged_pages: db.untagged_pages()?,
+            waiting_for_tags: db.count_waiting_for_tags()?,
             top,
         },
         review: ctx.review.clone(),
@@ -768,6 +804,23 @@ pub fn text(report: &Report) -> String {
         None => "unknown: set price_input_per_mtok and price_output_per_mtok in [llm]".to_string(),
     };
     writeln!(out, "  Cost        {cost}").unwrap();
+    if let Some(t) = report
+        .review
+        .as_ref()
+        .and_then(|r| r.tagging.as_ref())
+        .filter(|t| t.usage.requests > 0)
+    {
+        writeln!(
+            out,
+            "  Tagging     {} · {} requests · {} input / {} output tokens · {}",
+            t.model,
+            num(t.usage.requests as usize),
+            tokens(t.usage.input_tokens),
+            tokens(t.usage.output_tokens),
+            duration(t.usage.request_secs)
+        )
+        .unwrap();
+    }
     if let Some(r) = report.review.as_ref().filter(|r| r.usage.requests > 0) {
         writeln!(
             out,
@@ -817,6 +870,15 @@ pub fn text(report: &Report) -> String {
         num(t.untagged_pages)
     )
     .unwrap();
+    if t.waiting_for_tags > 0 {
+        writeln!(
+            out,
+            "Waiting    {} for their tags: `tabkeeper revise-tags` tags them from their titles and summaries, \
+             then reviews the tags",
+            crate::reconcile::count(t.waiting_for_tags, "page", "pages")
+        )
+        .unwrap();
+    }
     let shared: Vec<(String, usize)> = t.top.iter().filter(|(_, n)| *n > 1).cloned().collect();
     if !shared.is_empty() {
         writeln!(out, "Most used  {}", list(&shared, TOP_TAGS)).unwrap();

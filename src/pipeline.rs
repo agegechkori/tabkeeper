@@ -8,11 +8,14 @@ use futures_util::stream::{self, StreamExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::{Config, TagConfig};
-use crate::db::{Db, PageResult, PendingPage};
+use crate::db::{Db, DonePage, PageResult, PendingPage};
 use crate::extract::{extract, html_title};
 use crate::fetch::Fetcher;
 use crate::filter::Filter;
-use crate::llm::{LangMode, Llm, PageRejected, PageSummary, SummaryRequest};
+use crate::llm::{
+    LangMode, Llm, PageRejected, PageSummary, PageTag, Reviewer, SummaryRequest, tag_system_prompt,
+    tags_schema, user_prompt,
+};
 use crate::progress::Progress;
 use crate::tags::normalize_name;
 
@@ -413,7 +416,7 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
             text: &extracted.text,
             lang: self.lang,
             detected_lang,
-            tags: &self.config.tags,
+            tags: self.config.tags.at_import.then_some(&self.config.tags),
         };
         self.model_pages.set(self.model_pages.get() + 1);
         let started = std::time::Instant::now();
@@ -456,7 +459,12 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
         // pages can't create the same tag twice.
         let title = summary.title.trim();
         let mut db = self.db.borrow_mut();
-        let page_tags = resolve_tags(&db, &summary, &self.config.tags)?;
+        let at_import = self.config.tags.at_import;
+        let page_tags = if at_import {
+            resolve_tags(&db, &summary, &self.config.tags)?
+        } else {
+            Vec::new()
+        };
         let language = summary.language.trim().to_ascii_lowercase();
         let result = PageResult {
             title,
@@ -465,7 +473,12 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
             tags: &page_tags,
             page_title: page_title.as_deref(),
         };
-        db.save_result(page.id, &result).context("saving result")?;
+        if at_import {
+            db.save_result(page.id, &result)
+        } else {
+            db.save_untagged_result(page.id, &result)
+        }
+        .context("saving result")?;
         Ok(Outcome::Done(title.to_string()))
     }
 
@@ -527,6 +540,120 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
         }
         Ok(())
     }
+}
+
+/// What tagging the pages waiting for tags did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TagPass {
+    pub tagged: usize,
+    /// Pages the model couldn't tag: they go on without tags, as a page the
+    /// import gave none.
+    pub failed: usize,
+}
+
+/// Tags the pages an import summarized without tags, from their titles and
+/// summaries, as their notes show them: the page prompt's tag rules
+/// (`llm::tag_system_prompt`), the page prompt's user message with the title
+/// and summary as the page content, and the import's tag resolution, in page
+/// order. Each page is saved as its reply comes, so an interrupted pass goes
+/// on where it stopped. A page the model can't tag (an invalid reply) goes on
+/// without tags, but after `MODEL_FAILURE_STREAK` of them in a row the pass
+/// stops with an error and they keep waiting: the model or its settings are
+/// the likely problem. So does an error that isn't the page's, such as a
+/// server that stopped answering.
+pub async fn tag_waiting_pages<R: Reviewer>(
+    db: &mut Db,
+    llm: &R,
+    config: &Config,
+    progress_to_stderr: bool,
+) -> Result<TagPass> {
+    let pages = db.pages_waiting_for_tags()?;
+    let mut pass = TagPass::default();
+    if pages.is_empty() {
+        return Ok(pass);
+    }
+    let system = tag_system_prompt(&config.tags);
+    let system = &system;
+    let progress = Progress::new(pages.len(), progress_to_stderr);
+    let mut replies = stream::iter(
+        pages
+            .iter()
+            .map(|page| async move { (page, ask_tags(llm, system, page).await) }),
+    )
+    .buffered(config.run.concurrency.max(1));
+    // The pages the model couldn't tag since the last one it could.
+    let mut streak: Vec<&DonePage> = Vec::new();
+    let outcome: Result<()> = async {
+        while let Some((page, reply)) = replies.next().await {
+            let line = match reply {
+                Ok(summary) => {
+                    for failed in streak.drain(..) {
+                        db.tag_waiting_page(failed.id, &[])?;
+                    }
+                    let tags = resolve_tags(db, &summary, &config.tags)?;
+                    db.tag_waiting_page(page.id, &tags)?;
+                    pass.tagged += 1;
+                    let names: Vec<&str> = summary.tags.iter().map(|t| t.name.as_str()).collect();
+                    format!("tagged       {} -> {}", page.url, names.join(", "))
+                }
+                Err(err) if err.downcast_ref::<PageRejected>().is_some() => {
+                    pass.failed += 1;
+                    streak.push(page);
+                    if streak.len() >= MODEL_FAILURE_STREAK {
+                        anyhow::bail!(
+                            "{} pages in a row couldn't be tagged, the last one with: {err:#}. This usually means \
+                             a problem with the model or its settings rather than with the pages; they wait for \
+                             their tags until the next `tabkeeper revise-tags`",
+                            streak.len()
+                        );
+                    }
+                    format!("not tagged   {}: {err:#}", page.url)
+                }
+                Err(err) => {
+                    return Err(err.context(format!(
+                        "LLM request failed ({} of {} pages tagged; the rest wait for the next `tabkeeper \
+                         revise-tags`)",
+                        pass.tagged,
+                        pages.len()
+                    )));
+                }
+            };
+            progress.line(&line);
+            progress.advance(format!("{} tagged, {} not", pass.tagged, pass.failed));
+        }
+        for failed in streak.drain(..) {
+            db.tag_waiting_page(failed.id, &[])?;
+        }
+        Ok(())
+    }
+    .await;
+    progress.finish();
+    outcome.map(|()| pass)
+}
+
+/// Asks for a page's tags from its title and summary.
+async fn ask_tags<R: Reviewer>(llm: &R, system: &str, page: &DonePage) -> Result<PageSummary> {
+    let content = format!("{}\n\n{}", page.title, page.summary);
+    let request = SummaryRequest {
+        url: &page.url,
+        title: page.page_title.as_deref().unwrap_or(&page.title),
+        text: &content,
+        lang: &LangMode::English,
+        detected_lang: None,
+        tags: None,
+    };
+    let reply = llm
+        .ask_json(system, &user_prompt(&request), "summary_tags", tags_schema())
+        .await?;
+    let tags: Vec<PageTag> = serde_json::from_value(reply["tags"].clone())
+        .map_err(|err| PageRejected::invalid_reply(format!("the reply's tags: {err}")))?;
+    // The title names the page a new tag was first used for.
+    Ok(PageSummary {
+        title: page.title.clone(),
+        summary: page.summary.clone(),
+        language: String::new(),
+        tags,
+    })
 }
 
 /// Normalizes the model's tags, maps spelling variants to existing tags,
@@ -724,6 +851,233 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// An import that leaves the tags for later.
+    fn tags_later() -> Config {
+        let mut config = Config::default();
+        config.tags.at_import = false;
+        config
+    }
+
+    #[tokio::test]
+    async fn an_import_can_leave_the_tags_for_later() {
+        let mut db = db_with(&["https://a.com/", "https://broken.com/", "https://b.com/"]);
+        let config = tags_later();
+        let import = AskedForTags(
+            RefCell::default(),
+            FakeLlm::new(vec![
+                Ok(summary("Rust intro", &["ignored"], &[])),
+                Ok(summary("More Rust", &[], &[])),
+            ]),
+        );
+        let options = RunOptions {
+            config: &config,
+            lang: &LangMode::English,
+            filter: &Filter::default(),
+            limit: None,
+            budget: Budget::default(),
+            progress_to_stderr: false,
+        };
+        let stats = process_pending(&mut db, &FakeFetcher, &import, &options)
+            .await
+            .and_then(RunSummary::into_result)
+            .unwrap();
+        assert_eq!((stats.done, stats.unreachable), (2, 1));
+        // Asked for no tags, and keeps none; the stub has its status tag.
+        assert_eq!(*import.0.borrow(), [false, false]);
+        assert_eq!(page_tag_names(&db), ["status/unreachable"]);
+        assert_eq!(db.count_waiting_for_tags().unwrap(), 2);
+        assert_eq!(db.untagged_pages().unwrap(), 0, "waiting, not untagged");
+
+        // The tag pass: the page prompt's tag rules, its user message with
+        // the note's title and summary as the page content, and the
+        // import's resolution of the reply's tags.
+        let tagger = Reading(
+            RefCell::default(),
+            FakeLlm::new(vec![
+                Ok(summary(
+                    "Not used",
+                    &["programming-languages", "rust"],
+                    &[("programming-languages", "Languages for programming")],
+                )),
+                Err("reject"),
+            ]),
+        );
+        let pass = tag_waiting_pages(&mut db, &tagger, &config, false).await.unwrap();
+        assert_eq!(pass, TagPass { tagged: 1, failed: 1 });
+        let asked = tagger.0.borrow().clone();
+        assert!(asked[0].starts_with("Page URL: https://a.com/\n"), "{}", asked[0]);
+        assert!(
+            asked[0].ends_with("Page content:\n<<<\nRust intro\n\nA summary.\n>>>"),
+            "{}",
+            asked[0]
+        );
+        assert_eq!(
+            page_tag_names(&db),
+            ["programming-languages", "rust", "status/unreachable"]
+        );
+        let described: Vec<(String, Option<String>)> = db
+            .tags()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.name, t.description))
+            .collect();
+        assert!(described.contains(&("rust".to_string(), Some("first used for: Rust intro".to_string()))));
+        // The page the model couldn't tag goes on without tags; nothing waits.
+        assert_eq!(db.count_waiting_for_tags().unwrap(), 0);
+        assert_eq!(db.untagged_pages().unwrap(), 1);
+        let again = tag_waiting_pages(&mut db, &tagger, &config, false).await.unwrap();
+        assert_eq!(again, TagPass::default());
+        // The pages keep the import's titles.
+        let titles: Vec<String> = db
+            .note_pages()
+            .unwrap()
+            .into_iter()
+            .filter(|p| !p.url.contains("broken"))
+            .map(|p| p.title)
+            .collect();
+        assert_eq!(titles, ["Rust intro", "More Rust"]);
+    }
+
+    /// An archive of `n` pages that an import summarized without tags.
+    async fn waiting(n: usize) -> Db {
+        let urls: Vec<String> = (0..n).map(|i| format!("https://p{i}.com/")).collect();
+        let mut db = db_with(&urls.iter().map(String::as_str).collect::<Vec<_>>());
+        let replies = (0..n)
+            .map(|i| Ok(summary(&format!("Page {i}"), &[], &[])))
+            .collect();
+        let options = RunOptions {
+            config: &tags_later(),
+            lang: &LangMode::English,
+            filter: &Filter::default(),
+            limit: None,
+            budget: Budget::default(),
+            progress_to_stderr: false,
+        };
+        process_pending(&mut db, &FakeFetcher, &FakeLlm::new(replies), &options)
+            .await
+            .unwrap();
+        assert_eq!(db.count_waiting_for_tags().unwrap(), n);
+        db
+    }
+
+    #[tokio::test]
+    async fn pages_the_model_keeps_failing_to_tag_keep_waiting() {
+        let mut db = waiting(7).await;
+        let mut replies = vec![Err("reject"), Ok(summary("", &["rust"], &[]))];
+        replies.extend((0..MODEL_FAILURE_STREAK).map(|_| Err("reject")));
+        let tagger = Reading(RefCell::default(), FakeLlm::new(replies));
+        let err = tag_waiting_pages(&mut db, &tagger, &tags_later(), false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("5 pages in a row couldn't be tagged"),
+            "{err:#}"
+        );
+        // The first failure was followed by a page the model could tag, so
+        // that page goes on without tags; the five in a row keep waiting.
+        assert_eq!(db.count_waiting_for_tags().unwrap(), MODEL_FAILURE_STREAK);
+        assert_eq!(db.untagged_pages().unwrap(), 1);
+        let replies = (0..MODEL_FAILURE_STREAK)
+            .map(|_| Ok(summary("", &["rust"], &[])))
+            .collect();
+        let tagger = Reading(RefCell::default(), FakeLlm::new(replies));
+        let pass = tag_waiting_pages(&mut db, &tagger, &tags_later(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            pass,
+            TagPass {
+                tagged: MODEL_FAILURE_STREAK,
+                failed: 0
+            }
+        );
+        assert_eq!(db.count_waiting_for_tags().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_server_error_stops_the_tagging_and_the_rest_keep_waiting() {
+        let mut db = waiting(3).await;
+        let replies = vec![
+            Ok(summary("", &["rust"], &[])),
+            Err("connection refused"),
+            Ok(summary("", &["go"], &[])),
+        ];
+        let tagger = Reading(RefCell::default(), FakeLlm::new(replies));
+        let err = tag_waiting_pages(&mut db, &tagger, &tags_later(), false)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("1 of 3 pages tagged"), "{err:#}");
+        assert_eq!(page_tag_names(&db), ["rust"]);
+        assert_eq!(db.count_waiting_for_tags().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_import_tags_can_be_forgotten_until_a_review_has_seen_them() {
+        let mut db = db_with(&["https://a.com/", "https://broken.com/", "https://b.com/"]);
+        let import = FakeLlm::new(vec![
+            Ok(summary(
+                "Rust intro",
+                &["rust", "memory-safety"],
+                &[("rust", "The Rust language")],
+            )),
+            Ok(summary("More Rust", &["rust-lang"], &[])),
+        ]);
+        run(&mut db, &import).await.unwrap();
+        db.forget_import_tags().unwrap();
+        // Gone from the pages and the archive; the stub keeps its own.
+        assert_eq!(page_tag_names(&db), ["status/unreachable"]);
+        let names: Vec<String> = db.tags().unwrap().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["status/unreachable"]);
+        assert_eq!(db.count_waiting_for_tags().unwrap(), 2);
+        // Not once a review has seen the archive: its work would be lost.
+        db.freeze_review_topics().unwrap();
+        assert!(format!("{:#}", db.forget_import_tags().unwrap_err()).contains("reviewed"));
+    }
+
+    /// Records whether each page request asked for tags.
+    struct AskedForTags(RefCell<Vec<bool>>, FakeLlm);
+
+    impl Llm for AskedForTags {
+        async fn summarize(&self, request: &SummaryRequest<'_>) -> Result<PageSummary> {
+            self.0.borrow_mut().push(request.tags.is_some());
+            self.1.summarize(request).await
+        }
+    }
+
+    /// Records the user message of each request for a page's tags, and
+    /// answers with the tags of the fake's replies.
+    struct Reading(RefCell<Vec<String>>, FakeLlm);
+
+    impl Reviewer for Reading {
+        async fn ask_json(
+            &self,
+            system: &str,
+            user: &str,
+            name: &str,
+            schema: serde_json::Value,
+        ) -> Result<serde_json::Value> {
+            assert_eq!(name, "summary_tags");
+            assert!(system.starts_with("You tag a web page"), "{system}");
+            assert_eq!(schema, crate::llm::tags_schema());
+            self.0.borrow_mut().push(user.to_string());
+            let unused = SummaryRequest {
+                url: "",
+                title: "",
+                text: "",
+                lang: &LangMode::English,
+                detected_lang: None,
+                tags: None,
+            };
+            let reply = self.1.summarize(&unused).await?;
+            let tags: Vec<serde_json::Value> = reply
+                .tags
+                .iter()
+                .map(|t| serde_json::json!({"name": t.name, "description": t.description}))
+                .collect();
+            Ok(serde_json::json!({ "tags": tags }))
+        }
     }
 
     #[tokio::test]

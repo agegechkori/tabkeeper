@@ -47,7 +47,7 @@ This writes to `tabkeeper-out/` (change it with `--out`):
 Several pages are processed at once (`[run]` in the config). Runs can be interrupted and restarted: finished pages are kept, and URLs already processed are skipped. If the model server stops responding, the run stops after a few retries and leaves the remaining pages for the next run. Other commands:
 
 - `tabkeeper report`: print the report of the latest run again (`--json` for scripts)
-- `tabkeeper revise-tags [--yes]`: review the tags (see below); `tabkeeper undo` reverts the last review
+- `tabkeeper revise-tags [--yes]`: review the tags (see below), after tagging any pages imported with `--tags-later`; `tabkeeper undo` reverts the last review
 - `tabkeeper render`: rewrite the notes from the database
 - `tabkeeper config`: show where the config file goes, with an example ([config.example.toml](config.example.toml))
 
@@ -88,6 +88,8 @@ To see what the model was asked and answered, set `TABKEEPER_TRACE` to a file: e
 Before a big run, `--dry-run` shows what would be processed and estimates tokens, cost and time (from your last run, once there is one) without fetching or saving anything. `--max-tokens N` and `--max-cost DOLLARS` stop starting new pages once a limit would be reached; the rest stay pending for the next run. With a limit set, the tag review at the end of the run is skipped; run `tabkeeper revise-tags` when you're ready to spend on it. For cloud models, set `price_input_per_mtok` and `price_output_per_mtok` in `[llm]` to see costs.
 
 Useful `import` options: `--lang de` or `--lang original` for summaries in another language (tags stay English), `--limit N` to process only N pages, `--concurrency N` for how many tabs are processed at once, `--max-tags N` for the most tags a page gets, `--retry-failed` to try failed and unreachable pages again, and `--deny RULE` / `--allow RULE` to skip or limit URLs for one run, e.g. `--deny domain:mail.google.com`. Rules are `domain:`, `glob:`, `regex:` or `prefix:`; permanent ones go in `[filter]` in the config.
+
+**Summaries now, tags later.** `import --tags-later` (or `at_import = false` in `[tags]`) writes only each page's title and summary, and skips the tag review at the end, so its notes have no tags. Run `tabkeeper revise-tags` when you want them. It first tags those pages from their titles and summaries, as their notes show them, then reviews the tags as usual. An import that tags does the same in the review at its end. This moves the tagging to later rather than saving it: on 28 pages, the import took 1 min 25 s instead of 1 min 54 s, and the tagging later took 43 s. After the review, the tags were about as good as with tags at import on the open test sets, and a little worse on the sealed set (see section 4.1 of [docs/tagging-algorithm.md](docs/tagging-algorithm.md)).
 
 ## License
 

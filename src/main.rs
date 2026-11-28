@@ -93,6 +93,11 @@ enum Command {
         /// Maximum tags per page, overriding tags.max_per_page.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         max_tags: Option<u32>,
+        /// Summaries now, tags later: write only titles and summaries, with no
+        /// tag review at the end; `tabkeeper revise-tags` tags the pages from
+        /// them before it reviews the tags. Overrides tags.at_import.
+        #[arg(long)]
+        tags_later: bool,
         /// Apply the tag review's changes at the end of the run without asking.
         #[arg(long)]
         yes: bool,
@@ -102,7 +107,8 @@ enum Command {
     },
     /// Review the tags: merge duplicates, split ambiguous tags and, with
     /// hierarchical tags, put new tags in the tag tree. You approve the
-    /// changes; `tabkeeper undo` reverts them.
+    /// changes; `tabkeeper undo` reverts them. Pages imported with
+    /// --tags-later are tagged first, from their titles and summaries.
     ReviseTags {
         /// Apply the changes without asking.
         #[arg(long)]
@@ -134,6 +140,13 @@ enum Command {
         #[arg(long)]
         recorded_prompts: bool,
     },
+    /// Forget the import's tags and tag the pages again from their titles
+    /// and summaries, as the tag review first does for pages imported with
+    /// --tags-later (for experiments: what the review gets from an import
+    /// that leaves the tags for later). Only for an archive no review has
+    /// seen.
+    #[command(hide = true)]
+    TagFromSummaries,
 }
 
 #[tokio::main]
@@ -172,17 +185,22 @@ async fn run(cli: Cli) -> Result<()> {
             json,
             concurrency,
             max_tags,
+            tags_later,
             yes,
             taxonomy,
         } => {
             if taxonomy.is_some() {
                 config.tags.taxonomy = taxonomy;
             }
+            if tags_later {
+                config.tags.at_import = false;
+            }
             // A broken taxonomy file is found before the run, not after it,
             // if the review at the end will build the tree.
             if let Some(path) = &config.tags.taxonomy
                 && config.tags.style == config::TagStyle::Hierarchical
                 && config.reconcile.at_end_of_run
+                && config.tags.at_import
             {
                 tree::Taxonomy::load(path)?;
             }
@@ -291,15 +309,18 @@ async fn run(cli: Cli) -> Result<()> {
             let mut summary = result?;
             // A run stopped by an error skips the review, which would make
             // more model requests; so does a run with a budget, which the
-            // review could take it over.
+            // review could take it over. With the tags left for later, the
+            // review comes later too.
             let budgeted = max_tokens.is_some() || max_cost.is_some();
-            if config.reconcile.at_end_of_run && summary.stop.is_none() && budgeted {
+            let review_now =
+                config.reconcile.at_end_of_run && config.tags.at_import && summary.stop.is_none();
+            if review_now && budgeted {
                 say(
                     "The tag review was skipped because of --max-tokens/--max-cost; run `tabkeeper revise-tags` for it.",
                 );
             }
-            let review = if config.reconcile.at_end_of_run && summary.stop.is_none() && !budgeted {
-                let review = review_tags(&mut db, &config, yes, false, &say).await;
+            let review = if review_now && !budgeted {
+                let review = review_tags(&mut db, &config, yes, false, json, &say).await;
                 render::render_all(&db, &cli.out, config.notes.title, config.tags.style)?;
                 Some(review)
             } else {
@@ -344,7 +365,10 @@ async fn run(cli: Cli) -> Result<()> {
                 config.tags.taxonomy = taxonomy;
             }
             let mut db = open_db(&cli.out)?;
-            let review = review_tags(&mut db, &config, yes, true, &|text: &str| println!("{text}")).await;
+            let review = review_tags(&mut db, &config, yes, true, false, &|text: &str| {
+                println!("{text}")
+            })
+            .await;
             finish(&db, &cli.out, &config)?;
             if let Some(error) = &review.error {
                 bail!("the tag review failed: {error}");
@@ -401,6 +425,18 @@ async fn run(cli: Cli) -> Result<()> {
             file,
             recorded_prompts,
         } => replay(&config, &file, recorded_prompts).await?,
+        Command::TagFromSummaries => {
+            let mut db = open_db(&cli.out)?;
+            let llm = llm::OpenAiCompatible::new(&config.llm)?;
+            db.forget_import_tags()?;
+            let pass = pipeline::tag_waiting_pages(&mut db, &llm, &config, false).await;
+            render::render_all(&db, &cli.out, config.notes.title, config.tags.style)?;
+            let pass = pass?;
+            println!(
+                "Tagged {} pages from their titles and summaries; {} failed and have no tags.",
+                pass.tagged, pass.failed
+            );
+        }
         Command::Config => {
             match (&config_path, config::default_path()) {
                 (Some(p), _) => println!("Using config file {}.", p.display()),
@@ -478,11 +514,13 @@ async fn replay(config: &Config, file: &Path, recorded_prompts: bool) -> Result<
 /// needs the merged and split tags. A failure is reported, not returned: the
 /// run's pages are saved either way.
 /// `on_demand`: run by `revise-tags` rather than at the end of an import.
+/// `progress_to_stderr`: progress lines go to stderr, as `say` sends them.
 async fn review_tags(
     db: &mut Db,
     config: &Config,
     yes: bool,
     on_demand: bool,
+    progress_to_stderr: bool,
     say: &dyn Fn(&str),
 ) -> report::ReviewReport {
     let llm_config = config.reconcile.llm_config(&config.llm);
@@ -499,6 +537,13 @@ async fn review_tags(
             return outcome;
         }
     };
+    // Pages imported without tags get them first, as their import would
+    // have given them; the review reads them as it reads an import's tags.
+    // Until every one of them is tagged, the review waits.
+    if let Err(err) = tag_waiting(db, config, progress_to_stderr, say, &mut outcome).await {
+        outcome.error = Some(format!("{err:#}"));
+        return outcome;
+    }
     // Without embeddings, only plural/singular pairs are checked.
     let embedder = if config.embeddings.enabled {
         embed::OpenAiEmbedder::new(&config.embeddings, &config.llm).ok()
@@ -610,6 +655,37 @@ async fn review_tags(
     outcome.usage = llm::Reviewer::usage(&reviewer);
     outcome.embed_usage = embedder.as_ref().map(embed::Embedder::usage).unwrap_or_default();
     outcome
+}
+
+/// Tags the pages an import summarized without tags, from their titles and
+/// summaries, with the import's model (`[llm]`), and records it in `outcome`.
+async fn tag_waiting(
+    db: &mut Db,
+    config: &Config,
+    progress_to_stderr: bool,
+    say: &dyn Fn(&str),
+    outcome: &mut report::ReviewReport,
+) -> Result<()> {
+    let waiting = db.count_waiting_for_tags()?;
+    if waiting == 0 {
+        return Ok(());
+    }
+    say(&format!(
+        "Tagging {} from their titles and summaries, with {}.",
+        reconcile::count(waiting, "page", "pages"),
+        config.llm.model
+    ));
+    let tagger = llm::OpenAiCompatible::new(&config.llm)?;
+    let pass = pipeline::tag_waiting_pages(db, &tagger, config, progress_to_stderr).await;
+    let done = pass.as_ref().copied().unwrap_or_default();
+    outcome.tagging = Some(report::TaggingReport {
+        model: config.llm.model.clone(),
+        usage: llm::Reviewer::usage(&tagger),
+        tagged: done.tagged,
+        failed: done.failed,
+    });
+    pass.context("tagging the pages imported without tags failed")?;
+    Ok(())
 }
 
 /// A declined or undone retag is proposed again at the end of an import only

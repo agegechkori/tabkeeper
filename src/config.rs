@@ -316,6 +316,9 @@ pub struct TagConfig {
     pub taxonomy: Option<PathBuf>,
     pub max_per_page: usize,
     pub max_new_per_page: usize,
+    /// Tag pages as they are imported. Off: the import writes only titles
+    /// and summaries, and the next tag review tags the pages from them first.
+    pub at_import: bool,
     /// No longer used; accepted so that older config files still load.
     #[allow(dead_code)]
     vocabulary_limit: Option<serde::de::IgnoredAny>,
@@ -329,6 +332,7 @@ impl Default for TagConfig {
             taxonomy: None,
             max_per_page: 3,
             max_new_per_page: 2,
+            at_import: true,
             vocabulary_limit: None,
         }
     }
@@ -397,6 +401,7 @@ mod tests {
         assert_eq!(parsed.llm.model, defaults.llm.model);
         assert_eq!(parsed.llm.max_input_chars, defaults.llm.max_input_chars);
         assert_eq!(parsed.fetch.user_agent, defaults.fetch.user_agent);
+        assert_eq!(parsed.tags.at_import, defaults.tags.at_import);
     }
 
     #[test]
