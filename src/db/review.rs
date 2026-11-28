@@ -33,6 +33,17 @@ pub enum TagChange {
     /// exist yet are created; existing tags on it that aren't in the tree
     /// yet are put there.
     Place { parent: Vec<String>, tags: Vec<i64> },
+    /// Every listed page gets these topic tags instead of its current ones:
+    /// the tags chosen from a vocabulary built from the whole archive. Tags
+    /// that don't exist yet are created with the given descriptions.
+    Retag {
+        pages: Vec<PageTags>,
+        /// Each vocabulary tag's description, as (name, description). Tags
+        /// that exist take it too, except locked ones, also when none of
+        /// their pages is listed. Empty in retags from before this was kept.
+        #[serde(default)]
+        descriptions: Vec<(String, String)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,6 +51,26 @@ pub struct SplitPart {
     pub name: String,
     pub description: String,
     pub pages: Vec<i64>,
+}
+
+/// A page's new topic tags, as (name, description).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageTags {
+    pub page: i64,
+    pub tags: Vec<(String, String)>,
+}
+
+/// A done page with its topic tags.
+#[derive(Debug, Clone)]
+pub struct AnalyzedPage {
+    pub id: i64,
+    pub title: String,
+    pub summary: String,
+    /// The page's topic tags now, the broadest first.
+    pub tags: Vec<String>,
+    /// What the tag review reads: the topic tags the page had when a review
+    /// first saw it, as (name, description), or its tags now if none has.
+    pub topics: Vec<(String, String)>,
 }
 
 /// A topic tag with the number of pages it's on.
@@ -92,6 +123,12 @@ enum Step {
         placed: bool,
         created_at: String,
     },
+    /// A page's topic tags before and after a retag, as (raw tag, tag id).
+    PageTagsReplaced {
+        page: i64,
+        old: Vec<(String, i64)>,
+        new: Vec<(String, i64)>,
+    },
     /// The tag's place in the tree before it was moved.
     Moved {
         id: i64,
@@ -101,6 +138,11 @@ enum Step {
     Renamed {
         id: i64,
         old_name: String,
+    },
+    /// The tag's description before a retag replaced it.
+    Described {
+        id: i64,
+        old: Option<String>,
     },
 }
 
@@ -137,6 +179,80 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Done pages with their topic tags (not `status/` ones) in order, the
+    /// broadest first, and the topics the tag review reads for them, for
+    /// building the vocabulary from the whole archive.
+    pub fn analyzed_pages(&self) -> Result<Vec<AnalyzedPage>> {
+        let mut frozen: Vec<Option<String>> = Vec::new();
+        let mut pages: Vec<AnalyzedPage> = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, summary, review_topics FROM pages WHERE status = 'done' ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                AnalyzedPage {
+                    id: r.get(0)?,
+                    title: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    summary: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    tags: Vec::new(),
+                    topics: Vec::new(),
+                },
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (page, topics) = row?;
+            pages.push(page);
+            frozen.push(topics);
+        }
+        let index: std::collections::HashMap<i64, usize> =
+            pages.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        // Two raw tags of a page can resolve to one tag: it keeps its first place.
+        let mut stmt = self.conn.prepare(
+            "SELECT x.page_id, t.name, ifnull(t.description, '') FROM page_tags x
+             JOIN tags t ON t.id = x.resolved_tag_id
+             WHERE t.name NOT LIKE 'status/%'
+             GROUP BY x.page_id, t.id ORDER BY x.page_id, min(x.position), t.name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (page, name, description) = row?;
+            if let Some(&i) = index.get(&page) {
+                pages[i].tags.push(name.clone());
+                pages[i].topics.push((name, description));
+            }
+        }
+        for (page, frozen) in pages.iter_mut().zip(frozen) {
+            if let Some(json) = frozen {
+                page.topics = serde_json::from_str(&json).context("reading a page's review topics")?;
+            }
+        }
+        Ok(pages)
+    }
+
+    /// Freezes the topics the tag review reads for each done page that has
+    /// none yet: its topic tags now, with their descriptions. A page's first
+    /// review reads its import tags; later reviews read the same, not the
+    /// tags an earlier review gave it. Returns how many pages were frozen.
+    pub fn freeze_review_topics(&self) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut frozen = 0;
+        for page in self.analyzed_pages()? {
+            frozen += tx.execute(
+                "UPDATE pages SET review_topics = ?2 WHERE id = ?1 AND review_topics IS NULL",
+                params![page.id, serde_json::to_string(&page.topics)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(frozen)
+    }
+
     /// The tag that uses `name`, as its name or as an alias.
     pub fn tag_named(&self, name: &str) -> Result<Option<i64>> {
         Ok(self
@@ -158,6 +274,15 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Forgets the decisions whose keys start with `prefix`.
+    pub fn forget_tag_decisions(&self, prefix: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM tag_decisions WHERE substr(key, 1, length(?1)) = ?1",
+            [prefix],
+        )?;
+        Ok(())
+    }
+
     pub fn tag_decision(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -177,16 +302,27 @@ impl Db {
 
     #[cfg(test)]
     pub fn apply_tag_changes(&mut self, changes: &[TagChange]) -> Result<Applied> {
-        self.apply_reviewed_changes(changes, &[])
+        self.apply_reviewed_changes(changes, &[], None)
+    }
+
+    /// A number for a new tag review, shared by the revisions it applies.
+    pub fn next_review(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT coalesce(max(review), 0) + 1 FROM revisions", [], |r| {
+                r.get(0)
+            })?)
     }
 
     /// Applies the changes as one revision. A change that fails is left out,
     /// and the others are still applied. `decision_keys` holds each change's
     /// tag_decisions keys; undoing the revision declines those changes.
+    /// `review` is the tag review the revision belongs to.
     pub fn apply_reviewed_changes(
         &mut self,
         changes: &[TagChange],
         decision_keys: &[Vec<String>],
+        review: Option<i64>,
     ) -> Result<Applied> {
         let mut tx = self.conn.transaction()?;
         let mut steps = Vec::new();
@@ -201,6 +337,9 @@ impl Db {
                 TagChange::Rename { tag, name } => rename(&sp, *tag, name, &mut change_steps),
                 TagChange::Split { tag, into } => split(&sp, *tag, into, &mut change_steps),
                 TagChange::Place { parent, tags } => place(&sp, parent, tags, &mut change_steps),
+                TagChange::Retag { pages, descriptions } => {
+                    retag(&sp, pages, descriptions, &mut change_steps)
+                }
             };
             match result {
                 Ok(()) => {
@@ -217,13 +356,14 @@ impl Db {
             None
         } else {
             tx.execute(
-                "INSERT INTO revisions (created_at, status, changes, undo, decision_keys)
-                 VALUES (?1, 'applied', ?2, ?3, ?4)",
+                "INSERT INTO revisions (created_at, status, changes, undo, decision_keys, review)
+                 VALUES (?1, 'applied', ?2, ?3, ?4, ?5)",
                 params![
                     now(),
                     serde_json::to_string(&applied)?,
                     serde_json::to_string(&steps)?,
-                    serde_json::to_string(&keys)?
+                    serde_json::to_string(&keys)?,
+                    review
                 ],
             )?;
             Some(tx.last_insert_rowid())
@@ -232,39 +372,84 @@ impl Db {
         Ok(Applied { revision, failed })
     }
 
-    /// Undoes the latest applied revision, and records its changes as
-    /// declined so the review doesn't propose them again. Returns its id and
-    /// how many changes it had, or `None` if there is nothing to undo.
-    pub fn undo_last_revision(&mut self) -> Result<Option<(i64, usize)>> {
+    /// Undoes the latest tag review: all its applied revisions, the latest
+    /// first (the tree placements before the retag they were made after).
+    /// It is one transaction, so if a revision can't be undone, none is.
+    /// A revision from before reviews were numbered is undone on its own.
+    /// Returns the revisions undone and how many changes they had, or `None`
+    /// if there is nothing to undo.
+    pub fn undo_last_review(&mut self) -> Result<Option<(Vec<i64>, usize)>> {
         let tx = self.conn.transaction()?;
-        let latest: Option<(i64, String, String, String)> = tx
-            .query_row(
-                "SELECT id, changes, undo, decision_keys FROM revisions WHERE status = 'applied' ORDER BY id DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let Some((id, changes, undo, keys)) = latest else {
+        let Some(review) = latest_review(&tx)? else {
             return Ok(None);
         };
-        let changes: Vec<TagChange> = serde_json::from_str(&changes)?;
-        let steps: Vec<Step> = serde_json::from_str(&undo).context("reading the revision's undo record")?;
-        let mut freed_aliases = Vec::new();
-        for step in steps.into_iter().rev() {
-            undo_step(&tx, step, &mut freed_aliases)?;
+        let mut undone = Vec::new();
+        let mut changes = 0;
+        while let Some((id, n)) = undo_latest_revision(&tx)? {
+            undone.push(id);
+            changes += n;
+            match (review, latest_review(&tx)?) {
+                (Some(r), Some(Some(next))) if next == r => {}
+                _ => break,
+            }
         }
-        return_alias_pages(&tx, &freed_aliases)?;
-        let keys: Vec<String> = serde_json::from_str(&keys)?;
-        for key in keys {
-            tx.execute(
-                "INSERT OR REPLACE INTO tag_decisions (key, decision, source, created_at) VALUES (?1, 'declined', 'user', ?2)",
-                params![key, now()],
-            )?;
-        }
-        tx.execute("UPDATE revisions SET status = 'undone' WHERE id = ?1", [id])?;
         tx.commit()?;
-        Ok(Some((id, changes.len())))
+        Ok(Some((undone, changes)))
     }
+
+    /// Undoes the latest applied revision alone, even if its review has others.
+    #[cfg(test)]
+    pub fn undo_last_revision(&mut self) -> Result<Option<(i64, usize)>> {
+        let tx = self.conn.transaction()?;
+        let undone = undo_latest_revision(&tx)?;
+        tx.commit()?;
+        Ok(undone)
+    }
+}
+
+/// The review of the latest applied revision: `None` if there is no applied
+/// revision, `Some(None)` if it is from before reviews were numbered.
+fn latest_review(tx: &Connection) -> Result<Option<Option<i64>>> {
+    Ok(tx
+        .query_row(
+            "SELECT review FROM revisions WHERE status = 'applied' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Undoes the latest applied revision, and records its changes as declined so
+/// the review doesn't propose them again. Returns its id and how many changes
+/// it had, or `None` if there is nothing to undo.
+fn undo_latest_revision(tx: &Connection) -> Result<Option<(i64, usize)>> {
+    let latest: Option<(i64, String, String, String)> = tx
+        .query_row(
+            "SELECT id, changes, undo, decision_keys FROM revisions WHERE status = 'applied' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((id, changes, undo, keys)) = latest else {
+        return Ok(None);
+    };
+    let changes: Vec<TagChange> = serde_json::from_str(&changes)?;
+    let steps: Vec<Step> =
+        serde_json::from_str(&undo).with_context(|| format!("reading the undo record of revision {id}"))?;
+    let mut freed_aliases = Vec::new();
+    for step in steps.into_iter().rev() {
+        undo_step(tx, step, &mut freed_aliases)?;
+    }
+    return_alias_pages(tx, &freed_aliases)?;
+    let keys: Vec<String> = serde_json::from_str(&keys)?;
+    for key in keys {
+        tx.execute(
+            "INSERT OR REPLACE INTO tag_decisions (key, decision, source, created_at) VALUES (?1, 'declined', 'user', ?2)",
+            params![key, now()],
+        )?;
+    }
+    tx.execute("UPDATE revisions SET status = 'undone' WHERE id = ?1", [id])?;
+    Ok(Some((id, changes.len())))
 }
 
 fn retarget(tx: &Connection, from: i64, to: i64, page: Option<i64>, steps: &mut Vec<Step>) -> Result<()> {
@@ -358,6 +543,102 @@ fn is_below(tx: &Connection, id: i64, ancestor: i64) -> Result<bool> {
         current = position(tx, parent)?.0;
     }
     Ok(false)
+}
+
+/// Replaces each page's topic tags, and gives the tags the vocabulary's
+/// descriptions. Locked tags stay on their pages, with their descriptions.
+fn retag(
+    tx: &Connection,
+    pages: &[PageTags],
+    descriptions: &[(String, String)],
+    steps: &mut Vec<Step>,
+) -> Result<()> {
+    for PageTags { page, tags } in pages {
+        let old: Vec<(String, i64)> = tx
+            .prepare(
+                "SELECT x.raw_tag, x.resolved_tag_id FROM page_tags x JOIN tags t ON t.id = x.resolved_tag_id
+                 WHERE x.page_id = ?1 AND t.name NOT LIKE 'status/%' AND NOT t.locked ORDER BY x.position",
+            )?
+            .query_map([page], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (raw, tag) in &old {
+            tx.execute(
+                "DELETE FROM page_tags WHERE page_id = ?1 AND raw_tag = ?2 AND resolved_tag_id = ?3",
+                params![page, raw, tag],
+            )?;
+        }
+        let mut new = Vec::new();
+        for (position, (name, description)) in tags.iter().enumerate() {
+            // A tag, or the tag an alias with this name stands for.
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM tags WHERE name = ?1 UNION ALL SELECT tag_id FROM tag_aliases WHERE alias = ?1 LIMIT 1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let id = match existing {
+                Some(id) => id,
+                None => {
+                    tx.execute(
+                        "INSERT INTO tags (name, description, created_at) VALUES (?1, ?2, ?3)",
+                        params![name, description, now()],
+                    )?;
+                    let id = tx.last_insert_rowid();
+                    steps.push(Step::TagCreated { id, fallback: None });
+                    id
+                }
+            };
+            // A locked tag that stayed on the page, or a tag already given.
+            let present: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM page_tags WHERE page_id = ?1 AND resolved_tag_id = ?2)",
+                params![page, id],
+                |r| r.get(0),
+            )?;
+            if present {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO page_tags (page_id, raw_tag, resolved_tag_id, position) VALUES (?1, ?2, ?3, ?4)",
+                params![page, name, id, position as i64],
+            )?;
+            new.push((name.clone(), id));
+        }
+        steps.push(Step::PageTagsReplaced {
+            page: *page,
+            old,
+            new,
+        });
+    }
+    // A tag that existed keeps the description written for the first page
+    // it was used on ("The largest rainforest" for amazon, now the company's
+    // tag) unless it takes the vocabulary's: the tree and the next review
+    // read it.
+    for (name, description) in descriptions {
+        let description = description.trim();
+        if description.is_empty() {
+            continue;
+        }
+        let tag: Option<(i64, Option<String>, bool)> = tx
+            .query_row(
+                "SELECT id, description, locked FROM tags WHERE name = ?1
+                 UNION ALL SELECT t.id, t.description, t.locked FROM tag_aliases a JOIN tags t ON t.id = a.tag_id
+                 WHERE a.alias = ?1 LIMIT 1",
+                [name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, old, locked)) = tag else { continue };
+        if locked || old.as_deref() == Some(description) {
+            continue;
+        }
+        tx.execute(
+            "UPDATE tags SET description = ?2 WHERE id = ?1",
+            params![id, description],
+        )?;
+        steps.push(Step::Described { id, old });
+    }
+    Ok(())
 }
 
 fn place(tx: &Connection, parent: &[String], tags: &[i64], steps: &mut Vec<Step>) -> Result<()> {
@@ -713,6 +994,20 @@ fn undo_step(tx: &Connection, step: Step, freed_aliases: &mut Vec<(String, i64)>
                 absorb_tag(tx, newcomer, id)?;
             }
         }
+        Step::PageTagsReplaced { page, old, new } => {
+            for (raw, tag) in new {
+                tx.execute(
+                    "DELETE FROM page_tags WHERE page_id = ?1 AND raw_tag = ?2 AND resolved_tag_id = ?3",
+                    params![page, raw, tag],
+                )?;
+            }
+            for (position, (raw, tag)) in old.iter().enumerate() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO page_tags (page_id, raw_tag, resolved_tag_id, position) VALUES (?1, ?2, ?3, ?4)",
+                    params![page, raw, tag, position as i64],
+                )?;
+            }
+        }
         Step::Moved { id, parent, placed } => {
             tx.execute(
                 "UPDATE tags SET parent_id = ?2, placed = ?3 WHERE id = ?1",
@@ -722,6 +1017,9 @@ fn undo_step(tx: &Connection, step: Step, freed_aliases: &mut Vec<(String, i64)>
         Step::Renamed { id, old_name } => {
             tx.execute("UPDATE tags SET name = ?2 WHERE id = ?1", params![id, old_name])?;
             tx.execute("DELETE FROM embeddings WHERE kind = 'tag' AND ref_id = ?1", [id])?;
+        }
+        Step::Described { id, old } => {
+            tx.execute("UPDATE tags SET description = ?2 WHERE id = ?1", params![id, old])?;
         }
     }
     Ok(())
@@ -787,6 +1085,57 @@ mod tests {
 
     fn id(db: &Db, name: &str) -> i64 {
         db.find_tag(name).unwrap().unwrap().0
+    }
+
+    #[test]
+    fn undo_reverts_a_whole_review() {
+        let (mut db, _) = archive(&[&["a"], &["b"], &["c"], &["d"]]);
+        let before = names(&db);
+        let (a, b, c, d) = (id(&db, "a"), id(&db, "b"), id(&db, "c"), id(&db, "d"));
+        // A revision from before reviews were numbered, then a review of two.
+        db.apply_reviewed_changes(&[TagChange::Merge { from: a, into: b }], &[], None)
+            .unwrap();
+        let review = db.next_review().unwrap();
+        db.apply_reviewed_changes(&[TagChange::Merge { from: c, into: d }], &[], Some(review))
+            .unwrap();
+        db.apply_reviewed_changes(&[TagChange::Merge { from: b, into: d }], &[], Some(review))
+            .unwrap();
+        assert_eq!(db.next_review().unwrap(), review + 1);
+
+        assert_eq!(db.undo_last_review().unwrap(), Some((vec![3, 2], 2)));
+        assert_eq!(db.undo_last_review().unwrap(), Some((vec![1], 1)));
+        assert_eq!(names(&db), before);
+        assert_eq!(db.undo_last_review().unwrap(), None);
+    }
+
+    #[test]
+    fn a_review_that_cant_be_undone_whole_stays_applied() {
+        let (mut db, _) = archive(&[&["a"], &["b"], &["c"]]);
+        let (a, b, c) = (id(&db, "a"), id(&db, "b"), id(&db, "c"));
+        let review = db.next_review().unwrap();
+        db.apply_reviewed_changes(&[TagChange::Merge { from: a, into: b }], &[], Some(review))
+            .unwrap();
+        let keys = [vec!["merge:b:c".to_string()]];
+        db.apply_reviewed_changes(&[TagChange::Merge { from: b, into: c }], &keys, Some(review))
+            .unwrap();
+        let applied = names(&db);
+        // The older revision's undo record is unreadable.
+        db.conn
+            .execute("UPDATE revisions SET undo = 'garbled' WHERE id = 1", [])
+            .unwrap();
+
+        assert!(db.undo_last_review().is_err());
+        assert_eq!(names(&db), applied, "the newer revision isn't undone either");
+        assert_eq!(db.tag_decision("merge:b:c").unwrap(), None, "nor declined");
+        let undone: i64 = db
+            .conn
+            .query_row(
+                "SELECT count(*) FROM revisions WHERE status = 'undone'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(undone, 0);
     }
 
     #[test]
@@ -869,8 +1218,12 @@ mod tests {
         let (mut db, _) = archive(&[&["ml"], &["machine-learning"]]);
         let (ml, full) = (id(&db, "ml"), id(&db, "machine-learning"));
         let key = "merge:machine-learning|ml".to_string();
-        db.apply_reviewed_changes(&[TagChange::Merge { from: ml, into: full }], &[vec![key.clone()]])
-            .unwrap();
+        db.apply_reviewed_changes(
+            &[TagChange::Merge { from: ml, into: full }],
+            &[vec![key.clone()]],
+            None,
+        )
+        .unwrap();
         assert_eq!(db.tag_decision(&key).unwrap(), None);
         db.undo_last_revision().unwrap();
         assert_eq!(db.tag_decision(&key).unwrap().as_deref(), Some("declined"));
@@ -1087,6 +1440,160 @@ mod tests {
         db.undo_last_revision().unwrap();
         assert!(tree(&db).is_empty());
         assert_eq!(db.find_tag("technology").unwrap(), Some((technology, false)));
+    }
+
+    #[test]
+    fn retag_replaces_page_tags_and_undo_restores_them() {
+        let (mut db, pages) = archive(&[&["sourdough", "baguette"], &["rye-bread"]]);
+        let before = names(&db);
+        let bread = |page| PageTags {
+            page,
+            tags: vec![("bread".to_string(), "Bread and baking.".to_string())],
+        };
+        db.apply_tag_changes(&[TagChange::Retag {
+            pages: vec![bread(pages[0]), bread(pages[1])],
+            descriptions: vec![],
+        }])
+        .unwrap();
+        assert_eq!(names(&db), [("bread".to_string(), 2)]);
+        db.undo_last_revision().unwrap();
+        assert_eq!(names(&db), before);
+        assert_eq!(db.find_tag("bread").unwrap(), None, "the new tag is gone again");
+    }
+
+    #[test]
+    fn the_review_reads_the_topics_a_page_had_when_first_reviewed() {
+        let (mut db, pages) = archive(&[&["sourdough", "baguette"], &["rye-bread"]]);
+        db.conn
+            .execute(
+                "UPDATE tags SET description = 'Sourdough bread.' WHERE name = 'sourdough'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(db.freeze_review_topics().unwrap(), 2);
+        let bread = |page| PageTags {
+            page,
+            tags: vec![("bread".to_string(), "Bread and baking.".to_string())],
+        };
+        db.apply_tag_changes(&[TagChange::Retag {
+            pages: vec![bread(pages[0]), bread(pages[1])],
+            descriptions: vec![],
+        }])
+        .unwrap();
+        let analyzed = db.analyzed_pages().unwrap();
+        assert_eq!(analyzed[0].tags, ["bread"], "the tags now");
+        assert_eq!(
+            analyzed[0].topics,
+            [
+                ("sourdough".to_string(), "Sourdough bread.".to_string()),
+                ("baguette".to_string(), String::new())
+            ],
+            "what the review reads"
+        );
+        assert_eq!(db.freeze_review_topics().unwrap(), 0, "frozen once");
+    }
+
+    fn description(db: &Db, name: &str) -> Option<String> {
+        db.conn
+            .query_row("SELECT description FROM tags WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn retag_gives_existing_tags_the_vocabulary_descriptions_and_undo_restores_them() {
+        let (mut db, pages) = archive(&[&["amazon"], &["amazon"], &["homelab"], &["rust"]]);
+        let set = |name: &str, text: &str| {
+            db.conn
+                .execute(
+                    "UPDATE tags SET description = ?2 WHERE name = ?1",
+                    params![name, text],
+                )
+                .unwrap();
+        };
+        set("amazon", "The largest rainforest in the world");
+        set("homelab", "Servers at home");
+        set("rust", "The programming language");
+        db.conn
+            .execute("UPDATE tags SET locked = 1 WHERE name = 'homelab'", [])
+            .unwrap();
+        let described = |name: &str, text: &str| (name.to_string(), text.to_string());
+        db.apply_tag_changes(&[TagChange::Retag {
+            // Only the first page's tags change; rust's pages aren't listed.
+            pages: vec![PageTags {
+                page: pages[0],
+                tags: vec![
+                    described("amazon", "the company"),
+                    described("aws", "Cloud services."),
+                ],
+            }],
+            descriptions: vec![
+                described("amazon", "the company"),
+                described("aws", "Cloud services."),
+                described("homelab", "Home servers"),
+                described("rust", "  the programming language for safe systems "),
+            ],
+        }])
+        .unwrap();
+        assert_eq!(description(&db, "amazon").as_deref(), Some("the company"));
+        assert_eq!(description(&db, "aws").as_deref(), Some("Cloud services."));
+        assert_eq!(
+            description(&db, "homelab").as_deref(),
+            Some("Servers at home"),
+            "a locked tag keeps its description"
+        );
+        assert_eq!(
+            description(&db, "rust").as_deref(),
+            Some("the programming language for safe systems"),
+            "a tag none of whose pages changed takes it too"
+        );
+
+        db.undo_last_revision().unwrap();
+        assert_eq!(
+            description(&db, "amazon").as_deref(),
+            Some("The largest rainforest in the world")
+        );
+        assert_eq!(
+            description(&db, "rust").as_deref(),
+            Some("The programming language")
+        );
+        assert_eq!(db.find_tag("aws").unwrap(), None);
+    }
+
+    #[test]
+    fn retag_keeps_locked_tags_and_uses_aliases() {
+        let (mut db, pages) = archive(&[&["homelab", "servers"], &["machine-learning"]]);
+        db.conn
+            .execute("UPDATE tags SET locked = 1 WHERE name = 'homelab'", [])
+            .unwrap();
+        let ml = id(&db, "machine-learning");
+        db.add_alias("ml", ml, "user").unwrap();
+        let tagged = |page| PageTags {
+            page,
+            tags: vec![("ml".to_string(), "Machine learning.".to_string())],
+        };
+        db.apply_tag_changes(&[TagChange::Retag {
+            pages: vec![tagged(pages[0]), tagged(pages[1])],
+            descriptions: vec![],
+        }])
+        .unwrap();
+        assert_eq!(
+            names(&db),
+            [("homelab".to_string(), 1), ("machine-learning".to_string(), 2)]
+        );
+        assert_eq!(db.tag_named("ml").unwrap(), Some(ml), "no tag shadows the alias");
+    }
+
+    #[test]
+    fn analyzed_pages_list_each_tag_once() {
+        let (mut db, _) = archive(&[&["js", "javascript"]]);
+        db.apply_tag_changes(&[TagChange::Merge {
+            from: id(&db, "js"),
+            into: id(&db, "javascript"),
+        }])
+        .unwrap();
+        assert_eq!(db.analyzed_pages().unwrap()[0].tags, ["javascript"]);
     }
 
     #[test]

@@ -65,7 +65,10 @@ pub async fn review<R: Reviewer, E: Embedder>(
 
     let pairs = merge_candidates(db, &tags, &by_name, &name_vectors, config.similarity)?;
     let splits = match embedder {
-        Some(embedder) => split_candidates(db, &tags, embedder.model(), config)?,
+        Some(embedder) => {
+            store_page_vectors(db, embedder).await?;
+            split_candidates(db, &tags, embedder.model(), config)?
+        }
         None => Vec::new(),
     };
     let mut review = Review {
@@ -102,9 +105,10 @@ pub async fn review<R: Reviewer, E: Embedder>(
     let touched: HashSet<i64> = review
         .proposed
         .iter()
-        .flat_map(|p| match p.change {
-            TagChange::Merge { from, into } => vec![from, into],
-            TagChange::Rename { tag, .. } => vec![tag],
+        .flat_map(|p| match &p.change {
+            TagChange::Merge { from, into } => vec![*from, *into],
+            TagChange::Rename { tag, .. } => vec![*tag],
+            TagChange::Retag { .. } => vec![],
             TagChange::Split { .. } | TagChange::Place { .. } => vec![],
         })
         .collect();
@@ -269,6 +273,20 @@ struct SplitCandidate<'t> {
     vectors: HashMap<i64, Vec<f32>>,
 }
 
+/// Embeds the pages that have no vector for the embedding model yet: new
+/// pages, or all of them after a switch of models.
+async fn store_page_vectors<E: Embedder>(db: &Db, embedder: &E) -> Result<()> {
+    let model = embedder.model();
+    let missing = db.pages_missing_embedding(model)?;
+    for chunk in missing.chunks(BATCH_SIZE) {
+        let texts: Vec<String> = chunk.iter().map(|(_, text)| text.clone()).collect();
+        for ((id, _), vector) in chunk.iter().zip(embedder.embed(&texts).await?) {
+            db.put_embedding(EmbeddingKind::Page, *id, model, &vector)?;
+        }
+    }
+    Ok(())
+}
+
 /// Tags on enough pages whose page vectors fall into two clearly separate groups.
 fn split_candidates<'t>(
     db: &Db,
@@ -374,7 +392,7 @@ fn two_groups(vectors: &[&[f32]]) -> Option<(Vec<usize>, f32)> {
     Some((labels, similarity(&centres[0], &centres[1])))
 }
 
-fn normalized_mean(vectors: &[&[f32]]) -> Vec<f32> {
+pub(crate) fn normalized_mean(vectors: &[&[f32]]) -> Vec<f32> {
     let mut mean = vec![0.0f32; vectors[0].len()];
     for v in vectors {
         for (m, x) in mean.iter_mut().zip(v.iter()) {
@@ -443,6 +461,7 @@ async fn review_merges<R: Reviewer>(
             describe_tag(db, b)?
         ));
     }
+    // The model writes the fields in schema order: the pair's number first.
     let schema = json!({
         "type": "object", "additionalProperties": false, "required": ["decisions"],
         "properties": {"decisions": {"type": "array", "items": {
@@ -636,6 +655,8 @@ async fn review_split<R: Reviewer>(
             truncate_chars(summary, 200)
         ));
     }
+    // The model writes the fields in schema order: the meanings before the
+    // decision, as the prompt asks.
     let schema = json!({
         "type": "object", "additionalProperties": false, "required": ["meanings", "split", "tags", "assignments"],
         "properties": {
@@ -756,10 +777,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::db::PageResult;
 
-    /// Replies in order and records the prompts it was given.
+    /// Replies in order and records the prompts and schemas it was given.
     pub(crate) struct FakeReviewer {
         replies: RefCell<Vec<Value>>,
         pub(crate) prompts: RefCell<Vec<String>>,
+        pub(crate) schemas: RefCell<Vec<Value>>,
     }
 
     impl FakeReviewer {
@@ -767,13 +789,15 @@ pub(crate) mod tests {
             Self {
                 replies: RefCell::new(replies),
                 prompts: RefCell::default(),
+                schemas: RefCell::default(),
             }
         }
     }
 
     impl Reviewer for FakeReviewer {
-        async fn ask_json(&self, _system: &str, user: &str, _name: &str, _schema: Value) -> Result<Value> {
+        async fn ask_json(&self, _system: &str, user: &str, _name: &str, schema: Value) -> Result<Value> {
             self.prompts.borrow_mut().push(user.to_string());
+            self.schemas.borrow_mut().push(schema);
             Ok(self.replies.borrow_mut().remove(0))
         }
     }
@@ -1063,6 +1087,34 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(review.merge_candidates, 2);
+    }
+
+    #[tokio::test]
+    async fn pages_without_vectors_are_embedded_for_the_split_check() {
+        /// The vectors of no_names(), under another model's name.
+        struct OtherModel;
+        impl Embedder for OtherModel {
+            fn model(&self) -> &str {
+                "other"
+            }
+
+            async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                no_names().embed(texts).await
+            }
+        }
+        // The archive has vectors from model "m" only.
+        let db = archive(&[(&["a"], [1.0, 0.0, 0.0]), (&["b"], [0.0, 1.0, 0.0])]);
+        assert_eq!(db.pages_missing_embedding("other").unwrap().len(), 2);
+        review(
+            &db,
+            &FakeReviewer::new(vec![]),
+            Some(&OtherModel),
+            &ReconcileConfig::default(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(db.pages_missing_embedding("other").unwrap().is_empty());
     }
 
     #[tokio::test]

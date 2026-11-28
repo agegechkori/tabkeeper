@@ -24,18 +24,41 @@ pub struct Config {
 pub struct ReconcileConfig {
     /// Review the tags at the end of every `import` run.
     pub at_end_of_run: bool,
-    /// Model for the review; defaults to `llm.model`. A stronger model, or
-    /// thinking left on, pays off here: the review is a few requests per run.
+    /// Model for the review; defaults to `llm.model`. The review asks about
+    /// every page once (which tags fit it), with short replies.
     pub model: Option<String>,
     /// Replaces `llm.extra_body` for the review, e.g. `{}` to let a thinking
     /// model think.
     pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Replaces `llm.max_output_tokens` for the review, e.g. for a review
+    /// model that thinks: thinking counts toward the limit.
+    pub max_output_tokens: Option<u32>,
+    /// The review's temperature, instead of `llm.temperature`. At 0 a review
+    /// of the same archive gives the same tags.
+    pub temperature: f32,
     /// Tags whose embeddings are at least this similar are checked for being
     /// the same tag (cosine similarity, 0 to 1).
     pub similarity: f32,
     /// Tags on at least this many pages are checked for covering different
     /// meanings.
     pub split_min_pages: usize,
+    /// Build the vocabulary from the whole archive and retag every page from
+    /// it. Off: only merge duplicate tags and split ambiguous ones.
+    pub vocabulary: bool,
+    /// Pages at least this alike (cosine similarity) form a cluster that gets
+    /// a tag.
+    pub cluster_similarity: f32,
+    /// A tag needs at least this many pages to stay in the vocabulary.
+    pub min_support: usize,
+    /// Vocabulary tags offered to the model for each page.
+    pub candidates: usize,
+    /// Put an umbrella tag first on the pages of tags that are parts of one
+    /// interest (lisbon and algarve on a trip to portugal).
+    pub umbrellas: bool,
+    /// A tag is asked about with each smaller tag whose pages are at least
+    /// this alike to its own (cosine similarity of their mean page vectors),
+    /// as belonging to one interest.
+    pub umbrella_similarity: f32,
     /// Pages of one tag whose embeddings fall into two groups at most this
     /// similar to each other are checked for a split.
     pub split_similarity: f32,
@@ -49,8 +72,16 @@ impl Default for ReconcileConfig {
             at_end_of_run: true,
             model: None,
             extra_body: None,
+            max_output_tokens: None,
+            temperature: 0.0,
             similarity: 0.80,
             split_min_pages: 2,
+            vocabulary: true,
+            cluster_similarity: 0.75,
+            min_support: 3,
+            candidates: 8,
+            umbrellas: true,
+            umbrella_similarity: 0.85,
             split_similarity: 0.75,
             batch_size: 20,
         }
@@ -67,6 +98,10 @@ impl ReconcileConfig {
         if let Some(extra_body) = &self.extra_body {
             config.extra_body = extra_body.clone();
         }
+        if let Some(cap) = self.max_output_tokens {
+            config.max_output_tokens = cap;
+        }
+        config.temperature = self.temperature;
         config
     }
 }
@@ -109,7 +144,8 @@ pub struct FilterConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunConfig {
-    /// Pages processed at the same time.
+    /// Pages processed at the same time, in an import and when the tag
+    /// review tags them.
     pub concurrency: usize,
     /// Pages fetched at the same time from one domain.
     pub per_domain: usize,
@@ -137,8 +173,9 @@ pub struct EmbeddingsConfig {
     pub base_url: Option<String>,
     /// Defaults to `llm.api_key_env`.
     pub api_key_env: Option<String>,
-    /// How much of a page's text is embedded to pick the tags shown to the model.
-    pub page_chars: usize,
+    /// No longer used; accepted so that older config files still load.
+    #[allow(dead_code)]
+    page_chars: Option<serde::de::IgnoredAny>,
     pub timeout_secs: u64,
     /// US dollars per million tokens.
     pub price_per_mtok: f64,
@@ -151,7 +188,7 @@ impl Default for EmbeddingsConfig {
             model: "nomic-embed-text".into(),
             base_url: None,
             api_key_env: None,
-            page_chars: 2000,
+            page_chars: None,
             timeout_secs: 60,
             price_per_mtok: 0.0,
         }
@@ -185,6 +222,8 @@ pub struct LlmConfig {
     pub max_input_chars: usize,
     pub temperature: f32,
     pub timeout_secs: u64,
+    /// Most tokens a reply may have; 0 means no limit.
+    pub max_output_tokens: u32,
     /// Extra fields merged into every request body, for server-specific
     /// options such as turning off a model's thinking step.
     pub extra_body: serde_json::Map<String, serde_json::Value>,
@@ -206,6 +245,15 @@ impl LlmConfig {
     }
 }
 
+/// Page text the model reads. Past this, more text slows the model down
+/// (it spends most of a page reading the prompt) without better tags.
+pub const DEFAULT_MAX_INPUT_CHARS: usize = 4_000;
+
+/// Room for every reply tabkeeper asks for: the longest seen, a page summary
+/// or a batch of tree placements, is about 450 tokens. A reply that runs on
+/// past this ends early instead of holding the request until it times out.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 1_500;
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
@@ -214,9 +262,10 @@ impl Default for LlmConfig {
             model: "llama3.1:8b".into(),
             api_key_env: None,
             structured_output: StructuredOutput::default(),
-            max_input_chars: 12_000,
+            max_input_chars: DEFAULT_MAX_INPUT_CHARS,
             temperature: 0.2,
             timeout_secs: 300,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             extra_body: serde_json::Map::new(),
             retries: 3,
             requests_per_minute: 0,
@@ -267,8 +316,12 @@ pub struct TagConfig {
     pub taxonomy: Option<PathBuf>,
     pub max_per_page: usize,
     pub max_new_per_page: usize,
-    /// How many existing tags are shown to the model for each page.
-    pub vocabulary_limit: usize,
+    /// Tag pages as they are imported. Off: the import writes only titles
+    /// and summaries, and the next tag review tags the pages from them first.
+    pub at_import: bool,
+    /// No longer used; accepted so that older config files still load.
+    #[allow(dead_code)]
+    vocabulary_limit: Option<serde::de::IgnoredAny>,
 }
 
 impl Default for TagConfig {
@@ -277,9 +330,10 @@ impl Default for TagConfig {
             style: TagStyle::Hierarchical,
             max_depth: 3,
             taxonomy: None,
-            max_per_page: 5,
-            max_new_per_page: 3,
-            vocabulary_limit: 50,
+            max_per_page: 3,
+            max_new_per_page: 2,
+            at_import: true,
+            vocabulary_limit: None,
         }
     }
 }
@@ -318,6 +372,9 @@ impl Config {
         if config.reconcile.batch_size == 0 || config.reconcile.split_min_pages < 2 {
             bail!("reconcile.batch_size must be at least 1 and reconcile.split_min_pages at least 2");
         }
+        if config.reconcile.min_support < 2 || config.reconcile.candidates == 0 {
+            bail!("reconcile.min_support must be at least 2 and reconcile.candidates at least 1");
+        }
         if config.run.concurrency == 0 || config.run.per_domain == 0 {
             bail!("run.concurrency and run.per_domain must be at least 1");
         }
@@ -344,7 +401,7 @@ mod tests {
         assert_eq!(parsed.llm.model, defaults.llm.model);
         assert_eq!(parsed.llm.max_input_chars, defaults.llm.max_input_chars);
         assert_eq!(parsed.fetch.user_agent, defaults.fetch.user_agent);
-        assert_eq!(parsed.tags.vocabulary_limit, defaults.tags.vocabulary_limit);
+        assert_eq!(parsed.tags.at_import, defaults.tags.at_import);
     }
 
     #[test]
@@ -358,5 +415,23 @@ mod tests {
         assert_eq!(c.llm.model, "qwen3:8b");
         assert_eq!(c.llm.base_url, "http://localhost:11434/v1");
         assert_eq!(c.tags.max_depth, 3);
+    }
+
+    #[test]
+    fn the_review_can_have_its_own_reply_limit() {
+        let c = Config::parse("[llm]\nmax_output_tokens = 800").unwrap();
+        assert_eq!(c.reconcile.llm_config(&c.llm).max_output_tokens, 800);
+        let c = Config::parse("[llm]\nmax_output_tokens = 800\n[reconcile]\nmax_output_tokens = 0").unwrap();
+        assert_eq!(c.llm.max_output_tokens, 800);
+        assert_eq!(c.reconcile.llm_config(&c.llm).max_output_tokens, 0);
+    }
+
+    #[test]
+    fn the_review_runs_at_temperature_zero_unless_set() {
+        let c = Config::parse("[llm]\ntemperature = 0.7").unwrap();
+        assert_eq!(c.llm.temperature, 0.7);
+        assert_eq!(c.reconcile.llm_config(&c.llm).temperature, 0.0);
+        let c = Config::parse("[reconcile]\ntemperature = 1.0").unwrap();
+        assert_eq!(c.reconcile.llm_config(&c.llm).temperature, 1.0);
     }
 }

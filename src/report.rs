@@ -121,6 +121,8 @@ pub struct TagCounts {
     pub new_this_run: usize,
     pub used_once: usize,
     pub untagged_pages: usize,
+    /// Pages imported without tags, which the next tag review tags first.
+    pub waiting_for_tags: usize,
     /// (tag, pages), most used first.
     pub top: Vec<(String, usize)>,
 }
@@ -134,11 +136,24 @@ pub struct FailedPage {
     pub error: String,
 }
 
-/// What `build` needs to know about the run besides the database.
+/// The tag review's first step when pages were imported without tags:
+/// tagging them from their titles and summaries, with the `[llm]` model.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaggingReport {
+    pub model: String,
+    pub usage: StageUsage,
+    pub tagged: usize,
+    /// Pages the model couldn't tag; they go on without tags.
+    pub failed: usize,
+}
+
 /// What the tag review proposed and what was applied.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReviewReport {
+    /// Pages imported without tags that the review tagged first.
+    pub tagging: Option<TaggingReport>,
     pub model: String,
     pub usage: StageUsage,
     /// Embedding requests the review made: missing vectors and tag names.
@@ -149,6 +164,11 @@ pub struct ReviewReport {
     pub merges: usize,
     pub renames: usize,
     pub splits: usize,
+    /// Retags applied (at most one per review), and the pages they changed.
+    pub retags: usize,
+    pub retagged_pages: usize,
+    /// Tags in the vocabulary the retag chose from.
+    pub vocabulary_size: usize,
     /// Groups of tags put in the tag tree, and how many tags they held.
     pub placements: usize,
     pub tags_placed: usize,
@@ -160,8 +180,10 @@ pub struct ReviewReport {
     /// Approved placements held back because their path goes through a tag
     /// whose own placement was declined.
     pub held_back: usize,
-    /// The revisions applied, oldest first; `tabkeeper undo` reverts the last.
+    /// The revisions applied, oldest first; `tabkeeper undo` reverts them all.
     pub revisions: Vec<i64>,
+    /// The number this review's revisions share, so they are undone together.
+    pub review: Option<i64>,
     /// Approved changes that couldn't be applied, with the reason.
     pub failed: Vec<String>,
     /// Review requests that failed; their tags are checked again next time.
@@ -174,7 +196,7 @@ pub struct ReviewReport {
 
 impl ReviewReport {
     pub fn applied(&self) -> usize {
-        self.merges + self.renames + self.splits + self.placements
+        self.merges + self.renames + self.splits + self.placements + self.retags
     }
 
     pub fn count_applied(&mut self, change: &crate::db::TagChange) {
@@ -183,6 +205,10 @@ impl ReviewReport {
             TagChange::Merge { .. } => self.merges += 1,
             TagChange::Rename { .. } => self.renames += 1,
             TagChange::Split { .. } => self.splits += 1,
+            TagChange::Retag { pages, .. } => {
+                self.retags += 1;
+                self.retagged_pages += pages.len();
+            }
             TagChange::Place { tags, .. } => {
                 self.placements += 1;
                 self.tags_placed += tags.len();
@@ -192,6 +218,22 @@ impl ReviewReport {
 
     /// One line for the end of a run or `revise-tags`.
     pub fn line(&self) -> String {
+        let review = self.review_line();
+        match self.tagging.as_ref().filter(|t| t.tagged + t.failed > 0) {
+            Some(t) if t.failed > 0 => format!(
+                "{} tagged from their titles and summaries ({} couldn't be) · {review}",
+                crate::reconcile::count(t.tagged, "page", "pages"),
+                t.failed
+            ),
+            Some(t) => format!(
+                "{} tagged from their titles and summaries · {review}",
+                crate::reconcile::count(t.tagged, "page", "pages")
+            ),
+            None => review,
+        }
+    }
+
+    fn review_line(&self) -> String {
         if let Some(error) = &self.error {
             return format!("the tag review failed ({error}); run `tabkeeper revise-tags` to try again");
         }
@@ -215,6 +257,13 @@ impl ReviewReport {
             "{} merges · {} renames · {} splits",
             self.merges, self.renames, self.splits
         );
+        if self.retags > 0 {
+            done.push_str(&format!(
+                " · {} retagged from a vocabulary of {}",
+                crate::reconcile::count(self.retagged_pages, "page", "pages"),
+                crate::reconcile::count(self.vocabulary_size, "tag", "tags")
+            ));
+        }
         if self.placements > 0 {
             done.push_str(&format!(
                 " · {} placed in the tree",
@@ -330,7 +379,11 @@ pub async fn build(db: &Db, ctx: &RunContext<'_>) -> Result<Report> {
                 + embed_tokens as f64 * config.embeddings.price_per_mtok / 1e6
                 // The tag review is priced like the summaries.
                 + ctx.review.as_ref().map_or(0.0, |r| {
-                    prices.cost(r.usage.input_tokens, r.usage.output_tokens)
+                    let tagging = r.tagging.as_ref().map_or(0.0, |t| {
+                        prices.cost(t.usage.input_tokens, t.usage.output_tokens)
+                    });
+                    tagging
+                        + prices.cost(r.usage.input_tokens, r.usage.output_tokens)
                         + r.embed_usage.input_tokens as f64 * config.embeddings.price_per_mtok / 1e6
                 }),
         )
@@ -384,6 +437,7 @@ pub async fn build(db: &Db, ctx: &RunContext<'_>) -> Result<Report> {
             new_this_run: db.tags_created_since(ctx.started_at)?,
             used_once: topic.iter().filter(|t| t.direct == 1).count(),
             untagged_pages: db.untagged_pages()?,
+            waiting_for_tags: db.count_waiting_for_tags()?,
             top,
         },
         review: ctx.review.clone(),
@@ -521,7 +575,12 @@ pub fn warnings(report: &Report) -> Vec<String> {
         }
     }
     let done = report.run.done;
-    if done >= 10 && report.model.pages_cut * 10 >= done * 3 {
+    // Pages longer than the default are cut by design; only a lower limit
+    // can cut away too much.
+    if done >= 10
+        && report.model.max_input_chars < crate::config::DEFAULT_MAX_INPUT_CHARS
+        && report.model.pages_cut * 10 >= done * 3
+    {
         out.push(format!(
             "{}% of pages were cut to fit llm.max_input_chars ({}); consider raising it if your model's context allows.",
             report.model.pages_cut * 100 / done,
@@ -536,9 +595,9 @@ pub fn warnings(report: &Report) -> Vec<String> {
     }
     if let Some(embeddings) = report.model.embeddings.as_ref().filter(|e| e.errors > 0) {
         out.push(format!(
-            "{} embedding requests failed; affected pages were shown the most used tags. The next run fills in \
-             missing vectors.",
-            embeddings.errors
+            "The embedding model {} didn't work, so the tag review can't build the tag vocabulary and leaves the \
+             tags as they are. If it is missing on Ollama, run: ollama pull {}",
+            embeddings.model, embeddings.model
         ));
     }
     out
@@ -686,8 +745,6 @@ pub fn text(report: &Report) -> String {
             duration(e.usage.request_secs)
         )
         .unwrap();
-    } else {
-        out.push_str("  Embeddings  not used (the model was shown the most used tags)\n");
     }
     let u = &s.usage;
     writeln!(
@@ -747,6 +804,23 @@ pub fn text(report: &Report) -> String {
         None => "unknown: set price_input_per_mtok and price_output_per_mtok in [llm]".to_string(),
     };
     writeln!(out, "  Cost        {cost}").unwrap();
+    if let Some(t) = report
+        .review
+        .as_ref()
+        .and_then(|r| r.tagging.as_ref())
+        .filter(|t| t.usage.requests > 0)
+    {
+        writeln!(
+            out,
+            "  Tagging     {} · {} requests · {} input / {} output tokens · {}",
+            t.model,
+            num(t.usage.requests as usize),
+            tokens(t.usage.input_tokens),
+            tokens(t.usage.output_tokens),
+            duration(t.usage.request_secs)
+        )
+        .unwrap();
+    }
     if let Some(r) = report.review.as_ref().filter(|r| r.usage.requests > 0) {
         writeln!(
             out,
@@ -796,6 +870,15 @@ pub fn text(report: &Report) -> String {
         num(t.untagged_pages)
     )
     .unwrap();
+    if t.waiting_for_tags > 0 {
+        writeln!(
+            out,
+            "Waiting    {} for their tags: `tabkeeper revise-tags` tags them from their titles and summaries, \
+             then reviews the tags",
+            crate::reconcile::count(t.waiting_for_tags, "page", "pages")
+        )
+        .unwrap();
+    }
     let shared: Vec<(String, usize)> = t.top.iter().filter(|(_, n)| *n > 1).cloned().collect();
     if !shared.is_empty() {
         writeln!(out, "Most used  {}", list(&shared, TOP_TAGS)).unwrap();
@@ -1091,6 +1174,13 @@ mod tests {
             "3,000 input tokens fit in 4,096: {joined}"
         );
         assert_eq!(warnings.len(), 3, "{joined}");
+
+        let mut report = sample();
+        report.model.max_input_chars = crate::config::DEFAULT_MAX_INPUT_CHARS;
+        assert!(
+            !super::warnings(&report).join("\n").contains("were cut"),
+            "pages cut at the default limit are no problem"
+        );
     }
 
     #[test]

@@ -8,14 +8,16 @@ use futures_util::stream::{self, StreamExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::{Config, TagConfig};
-use crate::db::{Db, EmbeddingKind, PageResult, PendingPage, page_embedding_text, tag_embedding_text};
-use crate::embed::{BATCH_SIZE, Embedder, TagIndex};
-use crate::extract::{extract, html_title, truncate_chars};
+use crate::db::{Db, DonePage, PageResult, PendingPage};
+use crate::extract::{extract, html_title};
 use crate::fetch::Fetcher;
 use crate::filter::Filter;
-use crate::llm::{LangMode, Llm, PageRejected, PageSummary, SummaryRequest};
+use crate::llm::{
+    LangMode, Llm, PageRejected, PageSummary, PageTag, Reviewer, SummaryRequest, tag_system_prompt,
+    tags_schema, user_prompt,
+};
 use crate::progress::Progress;
-use crate::tags::{CountedTag, count_tree, format_vocabulary, is_offerable, most_used, normalize_name};
+use crate::tags::normalize_name;
 
 /// Reserved tags for the stub notes of pages without a summary.
 pub const UNREACHABLE_TAG: &str = "status/unreachable";
@@ -46,7 +48,7 @@ pub struct Stats {
 /// Limits on what a run may spend; it stops starting pages once one is reached.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Budget {
-    /// Input plus output tokens, summaries and embeddings together.
+    /// Input plus output tokens of the summaries.
     pub max_tokens: Option<u64>,
     /// US dollars, using the prices in the config.
     pub max_cost: Option<f64>,
@@ -89,62 +91,6 @@ enum Outcome {
     FailedAndStop(&'static str, String, anyhow::Error),
 }
 
-/// Embeddings for a run: the client plus every tag's vector in memory.
-pub struct Embeddings<'a, E: Embedder> {
-    embedder: &'a E,
-    index: TagIndex,
-    page_chars: usize,
-    /// Embedding requests that failed during the run. The next run fills in
-    /// any vectors that are still missing.
-    pub errors: usize,
-    /// (tag id, text) of new tags whose vectors couldn't be stored yet. They
-    /// are retried with the next page, so later pages can still be shown them.
-    unindexed_tags: Vec<(i64, String)>,
-}
-
-impl<'a, E: Embedder> Embeddings<'a, E> {
-    /// Embeds the tags and pages that have no vector for this model yet (for
-    /// example after switching models, or after an interrupted run) and
-    /// loads all tag vectors. Fails if the embeddings server can't be used.
-    pub async fn prepare(db: &Db, embedder: &'a E, page_chars: usize) -> Result<Self> {
-        let model = embedder.model();
-        // Checks the server and model even when there is nothing to backfill.
-        embedder.embed(&["tabkeeper".to_string()]).await?;
-        for (kind, missing) in [
-            (EmbeddingKind::Tag, db.tags_missing_embedding(model)?),
-            (EmbeddingKind::Page, db.pages_missing_embedding(model)?),
-        ] {
-            for chunk in missing.chunks(BATCH_SIZE) {
-                let texts: Vec<String> = chunk.iter().map(|(_, text)| text.clone()).collect();
-                let vectors = embedder.embed(&texts).await?;
-                for ((id, _), vector) in chunk.iter().zip(vectors) {
-                    db.put_embedding(kind, *id, model, &vector)?;
-                }
-            }
-        }
-        let index = TagIndex::new(db.embeddings(EmbeddingKind::Tag, model)?);
-        Ok(Self {
-            embedder,
-            index,
-            page_chars,
-            errors: 0,
-            unindexed_tags: Vec::new(),
-        })
-    }
-
-    /// Records a failed embedding request. Only the first one is printed,
-    /// so a flaky embeddings server doesn't flood the output.
-    fn note_error(&mut self, progress: &Progress, what: &str, consequence: &str, err: &anyhow::Error) {
-        if self.errors == 0 {
-            progress.line(&format!(
-                "Warning: {what} failed ({err:#}). Continuing: {consequence}. \
-                 Further embedding errors are counted, not shown."
-            ));
-        }
-        self.errors += 1;
-    }
-}
-
 /// Limits how many pages are fetched from one domain at the same time.
 struct DomainLimiter {
     per_domain: usize,
@@ -180,9 +126,6 @@ pub struct RunOptions<'a> {
     pub budget: Budget,
     /// Print progress to stderr, keeping stdout for a JSON report.
     pub progress_to_stderr: bool,
-    /// Tokens and cost spent before the run by something it doesn't track,
-    /// e.g. an embeddings setup that failed partway; counted toward the budget.
-    pub spent_elsewhere: (u64, f64),
 }
 
 #[cfg(test)]
@@ -197,14 +140,11 @@ impl RunSummary {
 }
 
 /// Processes pending pages, several at a time. Each page is saved as soon as
-/// it is done, so an interrupted run continues where it stopped. Without
-/// embeddings, the model is shown the most used tags instead of the most
-/// relevant ones.
-pub async fn process_pending<F: Fetcher, L: Llm, E: Embedder>(
+/// it is done, so an interrupted run continues where it stopped.
+pub async fn process_pending<F: Fetcher, L: Llm>(
     db: &mut Db,
     fetcher: &F,
     llm: &L,
-    embeddings: Option<&mut Embeddings<'_, E>>,
     options: &RunOptions<'_>,
 ) -> Result<RunSummary> {
     let RunOptions {
@@ -214,7 +154,6 @@ pub async fn process_pending<F: Fetcher, L: Llm, E: Embedder>(
         limit,
         budget,
         progress_to_stderr,
-        spent_elsewhere,
     } = *options;
     let mut stats = Stats::default();
     let mut pending = db.pending_pages()?;
@@ -232,21 +171,18 @@ pub async fn process_pending<F: Fetcher, L: Llm, E: Embedder>(
         db: RefCell::new(db),
         fetcher,
         llm,
-        embeddings: RefCell::new(embeddings),
         config,
         lang,
         domains: DomainLimiter {
             per_domain: config.run.per_domain,
             semaphores: RefCell::default(),
         },
-        progress: &progress,
         model_failures: Cell::new(0),
         fetch_secs: Cell::new(0.0),
         model_secs: Cell::new(0.0),
         pages_cut: Cell::new(0),
         model_pages: Cell::new(0),
         spent_before: Cell::new((0, 0.0)),
-        spent_elsewhere,
     };
     run.spent_before.set(run.spent());
     let stats = RefCell::new(stats);
@@ -345,26 +281,23 @@ pub async fn process_pending<F: Fetcher, L: Llm, E: Embedder>(
 }
 
 /// Shared state of a run. Pages run concurrently on one task, so the database
-/// and embeddings are only borrowed between awaits, never across one.
-struct Run<'r, 'e, F, L, E: Embedder> {
+/// is only borrowed between awaits, never across one.
+struct Run<'r, F, L> {
     db: RefCell<&'r mut Db>,
     fetcher: &'r F,
     llm: &'r L,
-    embeddings: RefCell<Option<&'r mut Embeddings<'e, E>>>,
     config: &'r Config,
     lang: &'r LangMode,
     domains: DomainLimiter,
-    progress: &'r Progress,
     /// Pages in a row that failed at the model.
     model_failures: Cell<usize>,
     fetch_secs: Cell<f64>,
     model_secs: Cell<f64>,
     pages_cut: Cell<usize>,
     model_pages: Cell<usize>,
-    /// Tokens and cost already spent when the pages started, e.g. on filling
-    /// in missing vectors; not part of what a page costs.
+    /// Tokens and cost already spent when the pages started; not part of
+    /// what a page costs.
     spent_before: Cell<(u64, f64)>,
-    spent_elsewhere: (u64, f64),
 }
 
 /// After this many pages in a row fail at the model, the problem is most
@@ -373,7 +306,7 @@ struct Run<'r, 'e, F, L, E: Embedder> {
 /// really are bad; --retry-failed brings them back after a settings fix.
 const MODEL_FAILURE_STREAK: usize = 5;
 
-impl<F: Fetcher, L: Llm, E: Embedder> Run<'_, '_, F, L, E> {
+impl<F: Fetcher, L: Llm> Run<'_, F, L> {
     /// Whether starting another page could cross a budget limit: the tokens
     /// and cost so far, plus what the `in_flight` pages will likely add at
     /// the average of the `finished` ones.
@@ -414,26 +347,15 @@ impl<F: Fetcher, L: Llm, E: Embedder> Run<'_, '_, F, L, E> {
         None
     }
 
-    /// Tokens and cost of the run so far, summaries and embeddings together.
+    /// Tokens and cost of the run's summaries so far.
     fn spent(&self) -> (u64, f64) {
         let summaries = self.llm.usage();
-        let embeddings = self
-            .embeddings
-            .borrow()
-            .as_deref()
-            .map(|e| e.embedder.usage())
-            .unwrap_or_default();
         let cost = self
             .config
             .llm
             .prices()
-            .cost(summaries.input_tokens, summaries.output_tokens)
-            + embeddings.input_tokens as f64 * self.config.embeddings.price_per_mtok / 1e6;
-        let (other_tokens, other_cost) = self.spent_elsewhere;
-        (
-            summaries.total_tokens() + embeddings.total_tokens() + other_tokens,
-            cost + other_cost,
-        )
+            .cost(summaries.input_tokens, summaries.output_tokens);
+        (summaries.total_tokens(), cost)
     }
 
     async fn process(&self, page: &PendingPage) -> Outcome {
@@ -488,15 +410,13 @@ impl<F: Fetcher, L: Llm, E: Embedder> Run<'_, '_, F, L, E> {
             .filter(|info| info.is_reliable())
             .map(|info| info.lang().eng_name());
 
-        let vocabulary = self.vocabulary(title, &extracted.text).await?;
         let request = SummaryRequest {
             url: &page.url,
             title,
             text: &extracted.text,
             lang: self.lang,
             detected_lang,
-            vocabulary: &vocabulary,
-            tags: &self.config.tags,
+            tags: self.config.tags.at_import.then_some(&self.config.tags),
         };
         self.model_pages.set(self.model_pages.get() + 1);
         let started = std::time::Instant::now();
@@ -538,22 +458,27 @@ impl<F: Fetcher, L: Llm, E: Embedder> Run<'_, '_, F, L, E> {
         // Resolving and saving happen without an await in between, so two
         // pages can't create the same tag twice.
         let title = summary.title.trim();
-        let text = summary.summary.trim();
-        let created = {
-            let mut db = self.db.borrow_mut();
-            let ResolvedTags { page_tags, created } = resolve_tags(&db, &summary, &self.config.tags)?;
-            let language = summary.language.trim().to_ascii_lowercase();
-            let result = PageResult {
-                title,
-                summary: text,
-                lang: (!language.is_empty()).then_some(language.as_str()),
-                tags: &page_tags,
-                page_title: page_title.as_deref(),
-            };
-            db.save_result(page.id, &result).context("saving result")?;
-            created
+        let mut db = self.db.borrow_mut();
+        let at_import = self.config.tags.at_import;
+        let page_tags = if at_import {
+            resolve_tags(&db, &summary, &self.config.tags)?
+        } else {
+            Vec::new()
         };
-        self.store_vectors(page.id, title, text, created).await?;
+        let language = summary.language.trim().to_ascii_lowercase();
+        let result = PageResult {
+            title,
+            summary: summary.summary.trim(),
+            lang: (!language.is_empty()).then_some(language.as_str()),
+            tags: &page_tags,
+            page_title: page_title.as_deref(),
+        };
+        if at_import {
+            db.save_result(page.id, &result)
+        } else {
+            db.save_untagged_result(page.id, &result)
+        }
+        .context("saving result")?;
         Ok(Outcome::Done(title.to_string()))
     }
 
@@ -615,147 +540,129 @@ impl<F: Fetcher, L: Llm, E: Embedder> Run<'_, '_, F, L, E> {
         }
         Ok(())
     }
+}
 
-    /// The existing tags to show the model: the most similar to the page, or
-    /// the most used ones without embeddings.
-    async fn vocabulary(&self, title: &str, text: &str) -> Result<String> {
-        // Tags whose vectors failed on an earlier page go along with this
-        // request, so this page can already be shown them.
-        let request = {
-            let mut embeddings = self.embeddings.borrow_mut();
-            match embeddings.as_deref_mut() {
-                Some(e) if e.index.len() > 0 || !e.unindexed_tags.is_empty() => {
-                    let retried = std::mem::take(&mut e.unindexed_tags);
-                    let mut texts: Vec<String> = retried.iter().map(|(_, text)| text.clone()).collect();
-                    texts.push(format!("{title}\n{}", truncate_chars(text, e.page_chars)));
-                    Some((e.embedder, retried, texts))
-                }
-                _ => None,
-            }
-        };
-        let mut page_vector = None;
-        if let Some((embedder, retried, texts)) = request {
-            let result = embedder.embed(&texts).await;
-            let mut embeddings = self.embeddings.borrow_mut();
-            let e = embeddings.as_deref_mut().expect("embeddings were checked above");
-            match result {
-                Ok(mut vectors) => {
-                    page_vector = vectors.pop();
-                    let db = self.db.borrow();
-                    for ((id, _), vector) in retried.into_iter().zip(vectors) {
-                        db.put_embedding(EmbeddingKind::Tag, id, embedder.model(), &vector)?;
-                        e.index.insert(id, vector);
+/// What tagging the pages waiting for tags did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TagPass {
+    pub tagged: usize,
+    /// Pages the model couldn't tag: they go on without tags, as a page the
+    /// import gave none.
+    pub failed: usize,
+}
+
+/// Tags the pages an import summarized without tags, from their titles and
+/// summaries, as their notes show them: the page prompt's tag rules
+/// (`llm::tag_system_prompt`), the page prompt's user message with the title
+/// and summary as the page content, and the import's tag resolution, in page
+/// order. Each page is saved as its reply comes, so an interrupted pass goes
+/// on where it stopped. A page the model can't tag (an invalid reply) goes on
+/// without tags, but after `MODEL_FAILURE_STREAK` of them in a row the pass
+/// stops with an error and they keep waiting: the model or its settings are
+/// the likely problem. So does an error that isn't the page's, such as a
+/// server that stopped answering.
+pub async fn tag_waiting_pages<R: Reviewer>(
+    db: &mut Db,
+    llm: &R,
+    config: &Config,
+    progress_to_stderr: bool,
+) -> Result<TagPass> {
+    let pages = db.pages_waiting_for_tags()?;
+    let mut pass = TagPass::default();
+    if pages.is_empty() {
+        return Ok(pass);
+    }
+    let system = tag_system_prompt(&config.tags);
+    let system = &system;
+    let progress = Progress::new(pages.len(), progress_to_stderr);
+    let mut replies = stream::iter(
+        pages
+            .iter()
+            .map(|page| async move { (page, ask_tags(llm, system, page).await) }),
+    )
+    .buffered(config.run.concurrency.max(1));
+    // The pages the model couldn't tag since the last one it could.
+    let mut streak: Vec<&DonePage> = Vec::new();
+    let outcome: Result<()> = async {
+        while let Some((page, reply)) = replies.next().await {
+            let line = match reply {
+                Ok(summary) => {
+                    for failed in streak.drain(..) {
+                        db.tag_waiting_page(failed.id, &[])?;
                     }
+                    let tags = resolve_tags(db, &summary, &config.tags)?;
+                    db.tag_waiting_page(page.id, &tags)?;
+                    pass.tagged += 1;
+                    let names: Vec<&str> = summary.tags.iter().map(|t| t.name.as_str()).collect();
+                    format!("tagged       {} -> {}", page.url, names.join(", "))
+                }
+                Err(err) if err.downcast_ref::<PageRejected>().is_some() => {
+                    pass.failed += 1;
+                    streak.push(page);
+                    if streak.len() >= MODEL_FAILURE_STREAK {
+                        anyhow::bail!(
+                            "{} pages in a row couldn't be tagged, the last one with: {err:#}. This usually means \
+                             a problem with the model or its settings rather than with the pages; they wait for \
+                             their tags until the next `tabkeeper revise-tags`",
+                            streak.len()
+                        );
+                    }
+                    format!("not tagged   {}: {err:#}", page.url)
                 }
                 Err(err) => {
-                    e.unindexed_tags.extend(retried);
-                    e.note_error(
-                        self.progress,
-                        "embedding a page",
-                        "that page is shown the most used tags instead of the most relevant ones",
-                        &err,
-                    );
+                    return Err(err.context(format!(
+                        "LLM request failed ({} of {} pages tagged; the rest wait for the next `tabkeeper \
+                         revise-tags`)",
+                        pass.tagged,
+                        pages.len()
+                    )));
                 }
-            }
-        }
-
-        let db = self.db.borrow();
-        let counted = count_tree(&db.tags()?, &db.tag_links()?);
-        let limit = self.config.tags.vocabulary_limit;
-        let shown = match (&page_vector, self.embeddings.borrow().as_deref()) {
-            (Some(vector), Some(e)) => relevant_tags(&counted, &e.index, vector, limit),
-            _ => most_used(&counted, limit),
-        };
-        Ok(format_vocabulary(&shown))
-    }
-
-    /// Stores the page's vector (for the end-of-run tag reconciliation) and
-    /// its new tags' vectors, so the next pages can be shown them. The page is
-    /// already saved, so a failure only costs vectors: the tags are retried
-    /// with the next page, and the next run fills in anything still missing.
-    async fn store_vectors(
-        &self,
-        page_id: i64,
-        title: &str,
-        text: &str,
-        created: Vec<(i64, String)>,
-    ) -> Result<()> {
-        let (embedder, tags) = {
-            let mut embeddings = self.embeddings.borrow_mut();
-            let Some(e) = embeddings.as_deref_mut() else {
-                return Ok(());
             };
-            let mut tags = std::mem::take(&mut e.unindexed_tags);
-            tags.extend(created);
-            (e.embedder, tags)
-        };
-        let mut texts: Vec<String> = tags.iter().map(|(_, text)| text.clone()).collect();
-        texts.push(page_embedding_text(title, text));
-        let result = embedder.embed(&texts).await;
-
-        let mut embeddings = self.embeddings.borrow_mut();
-        let e = embeddings.as_deref_mut().expect("embeddings were checked above");
-        let mut vectors = match result {
-            Ok(vectors) => vectors,
-            Err(err) => {
-                e.unindexed_tags.extend(tags);
-                e.note_error(
-                    self.progress,
-                    "storing vectors for new tags",
-                    "the tags are retried with the next page, and the next run fills in missing vectors",
-                    &err,
-                );
-                return Ok(());
-            }
-        };
-        let db = self.db.borrow();
-        let model = embedder.model();
-        db.put_embedding(
-            EmbeddingKind::Page,
-            page_id,
-            model,
-            &vectors.pop().expect("one vector per text"),
-        )?;
-        for ((id, _), vector) in tags.into_iter().zip(vectors) {
-            db.put_embedding(EmbeddingKind::Tag, id, model, &vector)?;
-            e.index.insert(id, vector);
+            progress.line(&line);
+            progress.advance(format!("{} tagged, {} not", pass.tagged, pass.failed));
+        }
+        for failed in streak.drain(..) {
+            db.tag_waiting_page(failed.id, &[])?;
         }
         Ok(())
     }
+    .await;
+    progress.finish();
+    outcome.map(|()| pass)
 }
 
-/// The `limit` tags most similar to the page, among tags in use.
-fn relevant_tags<'c>(
-    counted: &'c [CountedTag],
-    index: &TagIndex,
-    page: &[f32],
-    limit: usize,
-) -> Vec<&'c CountedTag> {
-    let by_id: HashMap<i64, &CountedTag> = counted
-        .iter()
-        .filter(|t| is_offerable(t))
-        .map(|t| (t.id, t))
-        .collect();
-    index
-        .nearest(page, limit, |id| by_id.contains_key(&id))
-        .iter()
-        .map(|id| by_id[id])
-        .collect()
-}
-
-struct ResolvedTags {
-    /// (raw tag as the model wrote it, tag id) for the page.
-    page_tags: Vec<(String, i64)>,
-    /// (tag id, text to embed) for each tag created for this page.
-    created: Vec<(i64, String)>,
+/// Asks for a page's tags from its title and summary.
+async fn ask_tags<R: Reviewer>(llm: &R, system: &str, page: &DonePage) -> Result<PageSummary> {
+    let content = format!("{}\n\n{}", page.title, page.summary);
+    let request = SummaryRequest {
+        url: &page.url,
+        title: page.page_title.as_deref().unwrap_or(&page.title),
+        text: &content,
+        lang: &LangMode::English,
+        detected_lang: None,
+        tags: None,
+    };
+    let reply = llm
+        .ask_json(system, &user_prompt(&request), "summary_tags", tags_schema())
+        .await?;
+    let tags: Vec<PageTag> = serde_json::from_value(reply["tags"].clone())
+        .map_err(|err| PageRejected::invalid_reply(format!("the reply's tags: {err}")))?;
+    // The title names the page a new tag was first used for.
+    Ok(PageSummary {
+        title: page.title.clone(),
+        summary: page.summary.clone(),
+        language: String::new(),
+        tags,
+    })
 }
 
 /// Normalizes the model's tags, maps spelling variants to existing tags,
 /// enforces the per-page limits, and creates new tags with their
-/// descriptions.
-fn resolve_tags(db: &Db, summary: &PageSummary, limits: &TagConfig) -> Result<ResolvedTags> {
+/// descriptions. Returns (raw tag as the model wrote it, tag id) for each of
+/// the page's tags.
+fn resolve_tags(db: &Db, summary: &PageSummary, limits: &TagConfig) -> Result<Vec<(String, i64)>> {
     let descriptions: HashMap<String, &str> = summary
-        .new_tags
+        .tags
         .iter()
         .filter_map(|t| {
             let desc = t.description.trim();
@@ -768,8 +675,8 @@ fn resolve_tags(db: &Db, summary: &PageSummary, limits: &TagConfig) -> Result<Re
 
     let mut seen = HashSet::new();
     let mut resolved = Vec::new();
-    let mut created = Vec::new();
-    for raw in &summary.tags {
+    let mut created = 0;
+    for raw in summary.tags.iter().map(|t| &t.name) {
         if resolved.len() >= limits.max_per_page {
             break;
         }
@@ -783,29 +690,25 @@ fn resolve_tags(db: &Db, summary: &PageSummary, limits: &TagConfig) -> Result<Re
             }
             None => {
                 // Over the new-tag limit: skip, unless the page would end up untagged.
-                if created.len() >= limits.max_new_per_page && !resolved.is_empty() {
+                if created >= limits.max_new_per_page && !resolved.is_empty() {
                     continue;
                 }
-                // Models often leave tags out of new_tags. Naming the page the tag
+                // Without a description from the model, naming the page the tag
                 // was first used for still tells later pages what it means, e.g.
                 // that `rust` was the programming language, not corrosion.
                 let description = match descriptions.get(&name) {
                     Some(d) => d.to_string(),
                     None => format!("first used for: {}", summary.title.trim()),
                 };
-                let id = db.create_tag(&name, Some(&description))?;
-                created.push((id, tag_embedding_text(&name, Some(&description))));
-                id
+                created += 1;
+                db.create_tag(&name, Some(&description))?
             }
         };
         if seen.insert(id) {
             resolved.push((raw.clone(), id));
         }
     }
-    Ok(ResolvedTags {
-        page_tags: resolved,
-        created,
-    })
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -818,7 +721,7 @@ mod tests {
 
     use super::*;
     use crate::fetch::{FetchError, FetchErrorKind, FetchedPage};
-    use crate::llm::NewTag;
+    use crate::llm::PageTag;
 
     struct FakeFetcher;
 
@@ -856,24 +759,24 @@ mod tests {
         }
     }
 
-    /// Returns queued replies in order and records the vocabulary it was shown.
+    /// Returns queued replies in order and counts the requests.
     struct FakeLlm {
         replies: RefCell<Vec<Result<PageSummary, &'static str>>>,
-        seen_vocab: RefCell<Vec<String>>,
+        requests: std::cell::Cell<u64>,
     }
 
     impl FakeLlm {
         fn new(replies: Vec<Result<PageSummary, &'static str>>) -> Self {
             Self {
                 replies: RefCell::new(replies),
-                seen_vocab: RefCell::default(),
+                requests: Default::default(),
             }
         }
     }
 
     impl Llm for FakeLlm {
-        async fn summarize(&self, request: &SummaryRequest<'_>) -> Result<PageSummary> {
-            self.seen_vocab.borrow_mut().push(request.vocabulary.to_string());
+        async fn summarize(&self, _request: &SummaryRequest<'_>) -> Result<PageSummary> {
+            self.requests.set(self.requests.get() + 1);
             match self.replies.borrow_mut().remove(0) {
                 Ok(s) => Ok(s),
                 Err("reject") => Err(PageRejected::rejected("too long".into()).into()),
@@ -883,7 +786,7 @@ mod tests {
 
         /// 80 input and 20 output tokens per request.
         fn usage(&self) -> crate::usage::StageUsage {
-            let requests = self.seen_vocab.borrow().len() as u64;
+            let requests = self.requests.get();
             crate::usage::StageUsage {
                 requests,
                 input_tokens: 80 * requests,
@@ -893,93 +796,20 @@ mod tests {
         }
     }
 
-    /// Bag-of-words vectors: texts sharing words are similar.
-    struct FakeEmbedder;
-
-    impl Embedder for FakeEmbedder {
-        fn model(&self) -> &str {
-            "fake"
-        }
-
-        async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-            Ok(texts
-                .iter()
-                .map(|text| {
-                    let mut v = vec![0.0f32; 32];
-                    for word in text
-                        .to_lowercase()
-                        .split(|c: char| !c.is_alphanumeric())
-                        .filter(|w| w.len() > 2)
-                    {
-                        let h = word
-                            .bytes()
-                            .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-                        v[h as usize % 32] += 1.0;
-                    }
-                    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
-                    v.into_iter().map(|x| x / norm).collect()
-                })
-                .collect())
-        }
-    }
-
-    /// Works while a run is being prepared, then fails the chosen requests:
-    /// embedding a page before the model call ("query"), or storing a
-    /// finished page's vectors ("store"). Store requests number from 0;
-    /// those in `failing_stores` fail.
-    struct FlakyEmbedder {
-        fail_query: bool,
-        failing_stores: std::ops::Range<usize>,
-        stores: std::cell::Cell<usize>,
-    }
-
-    impl FlakyEmbedder {
-        fn new(fail_query: bool, failing_stores: std::ops::Range<usize>) -> Self {
-            Self {
-                fail_query,
-                failing_stores,
-                stores: Default::default(),
-            }
-        }
-    }
-
-    impl Embedder for FlakyEmbedder {
-        fn model(&self) -> &str {
-            "fake"
-        }
-
-        async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-            // The fake fetcher's pages are titled "Page <url>"; a query ends
-            // with the page, after any tags being retried.
-            let is_query = texts.last().is_some_and(|t| t.starts_with("Page "));
-            let is_probe = texts.len() == 1 && texts[0] == "tabkeeper";
-            let fails = if is_probe {
-                false
-            } else if is_query {
-                self.fail_query
-            } else {
-                let n = self.stores.get();
-                self.stores.set(n + 1);
-                self.failing_stores.contains(&n)
-            };
-            if fails {
-                bail!("embeddings server returned HTTP 500");
-            }
-            FakeEmbedder.embed(texts).await
-        }
-    }
-
     fn summary(title: &str, tags: &[&str], new: &[(&str, &str)]) -> PageSummary {
         PageSummary {
             title: title.into(),
             summary: "A summary.".into(),
             language: "EN".into(),
-            tags: tags.iter().map(|t| t.to_string()).collect(),
-            new_tags: new
+            tags: tags
                 .iter()
-                .map(|(n, d)| NewTag {
-                    name: n.to_string(),
-                    description: d.to_string(),
+                .map(|t| PageTag {
+                    name: t.to_string(),
+                    description: new
+                        .iter()
+                        .find(|(n, _)| normalize_name(n) == normalize_name(t))
+                        .map(|(_, d)| d.to_string())
+                        .unwrap_or_default(),
                 })
                 .collect(),
         }
@@ -998,7 +828,6 @@ mod tests {
             db,
             &FakeFetcher,
             llm,
-            None::<&mut Embeddings<FakeEmbedder>>,
             &RunOptions {
                 config: &Config::default(),
                 lang: &LangMode::English,
@@ -1006,28 +835,6 @@ mod tests {
                 limit: None,
                 budget: Budget::default(),
                 progress_to_stderr: false,
-                spent_elsewhere: (0, 0.0),
-            },
-        )
-        .await
-        .and_then(RunSummary::into_result)
-    }
-
-    async fn run_with_embeddings(db: &mut Db, llm: &FakeLlm, config: &Config) -> Result<Stats> {
-        let mut embeddings = Embeddings::prepare(db, &FakeEmbedder, 2000).await.unwrap();
-        process_pending(
-            db,
-            &FakeFetcher,
-            llm,
-            Some(&mut embeddings),
-            &RunOptions {
-                config,
-                lang: &LangMode::English,
-                filter: &Filter::default(),
-                limit: None,
-                budget: Budget::default(),
-                progress_to_stderr: false,
-                spent_elsewhere: (0, 0.0),
             },
         )
         .await
@@ -1046,8 +853,235 @@ mod tests {
         names
     }
 
+    /// An import that leaves the tags for later.
+    fn tags_later() -> Config {
+        let mut config = Config::default();
+        config.tags.at_import = false;
+        config
+    }
+
     #[tokio::test]
-    async fn processes_pages_and_grows_vocabulary() {
+    async fn an_import_can_leave_the_tags_for_later() {
+        let mut db = db_with(&["https://a.com/", "https://broken.com/", "https://b.com/"]);
+        let config = tags_later();
+        let import = AskedForTags(
+            RefCell::default(),
+            FakeLlm::new(vec![
+                Ok(summary("Rust intro", &["ignored"], &[])),
+                Ok(summary("More Rust", &[], &[])),
+            ]),
+        );
+        let options = RunOptions {
+            config: &config,
+            lang: &LangMode::English,
+            filter: &Filter::default(),
+            limit: None,
+            budget: Budget::default(),
+            progress_to_stderr: false,
+        };
+        let stats = process_pending(&mut db, &FakeFetcher, &import, &options)
+            .await
+            .and_then(RunSummary::into_result)
+            .unwrap();
+        assert_eq!((stats.done, stats.unreachable), (2, 1));
+        // Asked for no tags, and keeps none; the stub has its status tag.
+        assert_eq!(*import.0.borrow(), [false, false]);
+        assert_eq!(page_tag_names(&db), ["status/unreachable"]);
+        assert_eq!(db.count_waiting_for_tags().unwrap(), 2);
+        assert_eq!(db.untagged_pages().unwrap(), 0, "waiting, not untagged");
+
+        // The tag pass: the page prompt's tag rules, its user message with
+        // the note's title and summary as the page content, and the
+        // import's resolution of the reply's tags.
+        let tagger = Reading(
+            RefCell::default(),
+            FakeLlm::new(vec![
+                Ok(summary(
+                    "Not used",
+                    &["programming-languages", "rust"],
+                    &[("programming-languages", "Languages for programming")],
+                )),
+                Err("reject"),
+            ]),
+        );
+        let pass = tag_waiting_pages(&mut db, &tagger, &config, false).await.unwrap();
+        assert_eq!(pass, TagPass { tagged: 1, failed: 1 });
+        let asked = tagger.0.borrow().clone();
+        assert!(asked[0].starts_with("Page URL: https://a.com/\n"), "{}", asked[0]);
+        assert!(
+            asked[0].ends_with("Page content:\n<<<\nRust intro\n\nA summary.\n>>>"),
+            "{}",
+            asked[0]
+        );
+        assert_eq!(
+            page_tag_names(&db),
+            ["programming-languages", "rust", "status/unreachable"]
+        );
+        let described: Vec<(String, Option<String>)> = db
+            .tags()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.name, t.description))
+            .collect();
+        assert!(described.contains(&("rust".to_string(), Some("first used for: Rust intro".to_string()))));
+        // The page the model couldn't tag goes on without tags; nothing waits.
+        assert_eq!(db.count_waiting_for_tags().unwrap(), 0);
+        assert_eq!(db.untagged_pages().unwrap(), 1);
+        let again = tag_waiting_pages(&mut db, &tagger, &config, false).await.unwrap();
+        assert_eq!(again, TagPass::default());
+        // The pages keep the import's titles.
+        let titles: Vec<String> = db
+            .note_pages()
+            .unwrap()
+            .into_iter()
+            .filter(|p| !p.url.contains("broken"))
+            .map(|p| p.title)
+            .collect();
+        assert_eq!(titles, ["Rust intro", "More Rust"]);
+    }
+
+    /// An archive of `n` pages that an import summarized without tags.
+    async fn waiting(n: usize) -> Db {
+        let urls: Vec<String> = (0..n).map(|i| format!("https://p{i}.com/")).collect();
+        let mut db = db_with(&urls.iter().map(String::as_str).collect::<Vec<_>>());
+        let replies = (0..n)
+            .map(|i| Ok(summary(&format!("Page {i}"), &[], &[])))
+            .collect();
+        let options = RunOptions {
+            config: &tags_later(),
+            lang: &LangMode::English,
+            filter: &Filter::default(),
+            limit: None,
+            budget: Budget::default(),
+            progress_to_stderr: false,
+        };
+        process_pending(&mut db, &FakeFetcher, &FakeLlm::new(replies), &options)
+            .await
+            .unwrap();
+        assert_eq!(db.count_waiting_for_tags().unwrap(), n);
+        db
+    }
+
+    #[tokio::test]
+    async fn pages_the_model_keeps_failing_to_tag_keep_waiting() {
+        let mut db = waiting(7).await;
+        let mut replies = vec![Err("reject"), Ok(summary("", &["rust"], &[]))];
+        replies.extend((0..MODEL_FAILURE_STREAK).map(|_| Err("reject")));
+        let tagger = Reading(RefCell::default(), FakeLlm::new(replies));
+        let err = tag_waiting_pages(&mut db, &tagger, &tags_later(), false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("5 pages in a row couldn't be tagged"),
+            "{err:#}"
+        );
+        // The first failure was followed by a page the model could tag, so
+        // that page goes on without tags; the five in a row keep waiting.
+        assert_eq!(db.count_waiting_for_tags().unwrap(), MODEL_FAILURE_STREAK);
+        assert_eq!(db.untagged_pages().unwrap(), 1);
+        let replies = (0..MODEL_FAILURE_STREAK)
+            .map(|_| Ok(summary("", &["rust"], &[])))
+            .collect();
+        let tagger = Reading(RefCell::default(), FakeLlm::new(replies));
+        let pass = tag_waiting_pages(&mut db, &tagger, &tags_later(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            pass,
+            TagPass {
+                tagged: MODEL_FAILURE_STREAK,
+                failed: 0
+            }
+        );
+        assert_eq!(db.count_waiting_for_tags().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_server_error_stops_the_tagging_and_the_rest_keep_waiting() {
+        let mut db = waiting(3).await;
+        let replies = vec![
+            Ok(summary("", &["rust"], &[])),
+            Err("connection refused"),
+            Ok(summary("", &["go"], &[])),
+        ];
+        let tagger = Reading(RefCell::default(), FakeLlm::new(replies));
+        let err = tag_waiting_pages(&mut db, &tagger, &tags_later(), false)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("1 of 3 pages tagged"), "{err:#}");
+        assert_eq!(page_tag_names(&db), ["rust"]);
+        assert_eq!(db.count_waiting_for_tags().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_import_tags_can_be_forgotten_until_a_review_has_seen_them() {
+        let mut db = db_with(&["https://a.com/", "https://broken.com/", "https://b.com/"]);
+        let import = FakeLlm::new(vec![
+            Ok(summary(
+                "Rust intro",
+                &["rust", "memory-safety"],
+                &[("rust", "The Rust language")],
+            )),
+            Ok(summary("More Rust", &["rust-lang"], &[])),
+        ]);
+        run(&mut db, &import).await.unwrap();
+        db.forget_import_tags().unwrap();
+        // Gone from the pages and the archive; the stub keeps its own.
+        assert_eq!(page_tag_names(&db), ["status/unreachable"]);
+        let names: Vec<String> = db.tags().unwrap().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["status/unreachable"]);
+        assert_eq!(db.count_waiting_for_tags().unwrap(), 2);
+        // Not once a review has seen the archive: its work would be lost.
+        db.freeze_review_topics().unwrap();
+        assert!(format!("{:#}", db.forget_import_tags().unwrap_err()).contains("reviewed"));
+    }
+
+    /// Records whether each page request asked for tags.
+    struct AskedForTags(RefCell<Vec<bool>>, FakeLlm);
+
+    impl Llm for AskedForTags {
+        async fn summarize(&self, request: &SummaryRequest<'_>) -> Result<PageSummary> {
+            self.0.borrow_mut().push(request.tags.is_some());
+            self.1.summarize(request).await
+        }
+    }
+
+    /// Records the user message of each request for a page's tags, and
+    /// answers with the tags of the fake's replies.
+    struct Reading(RefCell<Vec<String>>, FakeLlm);
+
+    impl Reviewer for Reading {
+        async fn ask_json(
+            &self,
+            system: &str,
+            user: &str,
+            name: &str,
+            schema: serde_json::Value,
+        ) -> Result<serde_json::Value> {
+            assert_eq!(name, "summary_tags");
+            assert!(system.starts_with("You tag a web page"), "{system}");
+            assert_eq!(schema, crate::llm::tags_schema());
+            self.0.borrow_mut().push(user.to_string());
+            let unused = SummaryRequest {
+                url: "",
+                title: "",
+                text: "",
+                lang: &LangMode::English,
+                detected_lang: None,
+                tags: None,
+            };
+            let reply = self.1.summarize(&unused).await?;
+            let tags: Vec<serde_json::Value> = reply
+                .tags
+                .iter()
+                .map(|t| serde_json::json!({"name": t.name, "description": t.description}))
+                .collect();
+            Ok(serde_json::json!({ "tags": tags }))
+        }
+    }
+
+    #[tokio::test]
+    async fn processes_pages() {
         let mut db = db_with(&["https://a.com/", "https://broken.com/", "https://b.com/"]);
         let llm = FakeLlm::new(vec![
             Ok(summary(
@@ -1073,17 +1107,8 @@ mod tests {
             }
         );
 
-        // The second page was shown the tags the first page created.
-        let seen = llm.seen_vocab.borrow();
-        assert_eq!(seen[0], "");
-        assert_eq!(
-            seen[1],
-            "memory-safety (1) - first used for: Rust intro\nrust-programming (1) - The Rust language"
-        );
-
         // The model's status/ tag was dropped and paths became flat names; the
-        // only status tag is the one tabkeeper put on the unreachable page,
-        // which the model is never offered.
+        // only status tag is the one tabkeeper put on the unreachable page.
         assert_eq!(
             page_tag_names(&db),
             [
@@ -1093,7 +1118,6 @@ mod tests {
                 "status/unreachable"
             ]
         );
-        assert!(!seen[1].contains("status/"));
         let pages = db.note_pages().unwrap();
         assert_eq!(pages[0].lang.as_deref(), Some("en"));
         assert_eq!(db.status_counts().unwrap().unreachable, 1);
@@ -1296,7 +1320,6 @@ mod tests {
             &mut db,
             &FakeFetcher,
             &llm,
-            None::<&mut Embeddings<FakeEmbedder>>,
             &RunOptions {
                 config: &Config::default(),
                 lang: &LangMode::English,
@@ -1304,7 +1327,6 @@ mod tests {
                 limit: None,
                 budget: Budget::default(),
                 progress_to_stderr: false,
-                spent_elsewhere: (0, 0.0),
             },
         )
         .await
@@ -1344,7 +1366,6 @@ mod tests {
             &mut db,
             &FakeFetcher,
             &llm,
-            None::<&mut Embeddings<FakeEmbedder>>,
             &RunOptions {
                 config: &config,
                 lang: &LangMode::English,
@@ -1352,7 +1373,6 @@ mod tests {
                 limit: None,
                 budget: Budget::default(),
                 progress_to_stderr: false,
-                spent_elsewhere: (0, 0.0),
             },
         )
         .await
@@ -1386,10 +1406,11 @@ mod tests {
 
     #[tokio::test]
     async fn merges_spelling_variants_into_existing_tags() {
-        let mut db = db_with(&["https://a.com/", "https://b.com/"]);
+        let mut db = db_with(&["https://a.com/", "https://b.com/", "https://c.com/"]);
         let llm = FakeLlm::new(vec![
-            Ok(summary("T", &["board-games", "machine-learning", "glass"], &[])),
-            Ok(summary("T", &["Board Games", "machinelearning", "glasses"], &[])),
+            Ok(summary("T", &["board-games", "machine-learning"], &[])),
+            Ok(summary("T", &["Board Games", "machinelearning", "glass"], &[])),
+            Ok(summary("T", &["glasses"], &[])),
         ]);
         run(&mut db, &llm).await.unwrap();
         // Spacing and hyphen variants resolve to the existing tags; a plural is
@@ -1408,214 +1429,8 @@ mod tests {
         let mut db = db_with(&["https://a.com/"]);
         let llm = FakeLlm::new(vec![Ok(summary("T", &["a", "b", "c", "d", "e"], &[]))]);
         run(&mut db, &llm).await.unwrap();
-        assert_eq!(page_tag_names(&db), ["a", "b", "c"]);
-    }
-
-    #[tokio::test]
-    async fn embeddings_pick_the_most_relevant_tags() {
-        let mut db = db_with(&[
-            "https://a.com/rust",
-            "https://b.com/bread",
-            "https://c.com/bread-again",
-        ]);
-        let llm = FakeLlm::new(vec![
-            Ok(summary(
-                "Rust",
-                &["rust-programming", "memory-safety", "systems-programming"],
-                &[(
-                    "rust-programming",
-                    "Rust is a systems programming language focused on safety",
-                )],
-            )),
-            Ok(summary(
-                "Bread",
-                &["sourdough", "baking"],
-                &[("sourdough", "Sourdough bread leavened with wild yeast")],
-            )),
-            Ok(summary("Bread again", &["sourdough"], &[])),
-        ]);
-        let config = Config {
-            tags: TagConfig {
-                vocabulary_limit: 1,
-                ..TagConfig::default()
-            },
-            ..Config::default()
-        };
-        run_with_embeddings(&mut db, &llm, &config).await.unwrap();
-
-        // With room for one tag, the bread page was shown sourdough, not a rust tag.
-        let seen = llm.seen_vocab.borrow();
-        assert!(seen[2].starts_with("sourdough (1)"), "{}", seen[2]);
-
-        // Every tag and every page has a vector now.
-        assert!(db.tags_missing_embedding("fake").unwrap().is_empty());
-        assert!(db.pages_missing_embedding("fake").unwrap().is_empty());
-        assert_eq!(db.embeddings(EmbeddingKind::Page, "fake").unwrap().len(), 3);
-    }
-
-    #[tokio::test]
-    async fn failed_page_embedding_falls_back_to_most_used_tags() {
-        let mut db = db_with(&["https://a.com/", "https://b.com/"]);
-        let llm = FakeLlm::new(vec![
-            Ok(summary("First", &["alpha"], &[])),
-            Ok(summary("Second", &["beta"], &[])),
-        ]);
-        let embedder = FlakyEmbedder::new(true, 0..0);
-        let mut embeddings = Embeddings::prepare(&db, &embedder, 2000).await.unwrap();
-        let stats = process_pending(
-            &mut db,
-            &FakeFetcher,
-            &llm,
-            Some(&mut embeddings),
-            &RunOptions {
-                config: &Config::default(),
-                lang: &LangMode::English,
-                filter: &Filter::default(),
-                limit: None,
-                budget: Budget::default(),
-                progress_to_stderr: false,
-                spent_elsewhere: (0, 0.0),
-            },
-        )
-        .await
-        .unwrap()
-        .into_result()
-        .unwrap();
-        assert_eq!(
-            stats,
-            Stats {
-                done: 2,
-                model_pages: 2,
-                ..Stats::default()
-            }
-        );
-        assert_eq!(embeddings.errors, 1);
-        // The second page couldn't be embedded, so it was shown the most used tags.
-        assert!(llm.seen_vocab.borrow()[1].starts_with("alpha (1)"));
-    }
-
-    #[tokio::test]
-    async fn failed_vector_storage_keeps_the_page_and_is_backfilled() {
-        let mut db = db_with(&["https://a.com/", "https://b.com/"]);
-        let llm = FakeLlm::new(vec![
-            Ok(summary("First", &["alpha"], &[])),
-            Ok(summary("Second", &["beta"], &[])),
-        ]);
-        let embedder = FlakyEmbedder::new(false, 0..usize::MAX);
-        let mut embeddings = Embeddings::prepare(&db, &embedder, 2000).await.unwrap();
-        let stats = process_pending(
-            &mut db,
-            &FakeFetcher,
-            &llm,
-            Some(&mut embeddings),
-            &RunOptions {
-                config: &Config::default(),
-                lang: &LangMode::English,
-                filter: &Filter::default(),
-                limit: None,
-                budget: Budget::default(),
-                progress_to_stderr: false,
-                spent_elsewhere: (0, 0.0),
-            },
-        )
-        .await
-        .unwrap()
-        .into_result()
-        .unwrap();
-        assert_eq!(
-            stats,
-            Stats {
-                done: 2,
-                model_pages: 2,
-                ..Stats::default()
-            }
-        );
-        assert_eq!(embeddings.errors, 2);
-        // alpha was retried with the second page's query, which worked; beta's
-        // store failed on the last page, and so did both page vectors.
-        let missing: Vec<String> = db
-            .tags_missing_embedding("fake")
-            .unwrap()
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect();
-        assert_eq!(missing, ["beta: first used for: Second"]);
-        assert_eq!(db.pages_missing_embedding("fake").unwrap().len(), 2);
-        // The next run fills in what's missing.
-        Embeddings::prepare(&db, &FakeEmbedder, 2000).await.unwrap();
-        assert!(db.tags_missing_embedding("fake").unwrap().is_empty());
-        assert!(db.pages_missing_embedding("fake").unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn tags_from_a_failed_store_are_shown_to_the_next_page() {
-        let mut db = db_with(&[
-            "https://a.com/bread",
-            "https://b.com/rust",
-            "https://c.com/rust-again",
-        ]);
-        let llm = FakeLlm::new(vec![
-            Ok(summary(
-                "Bread",
-                &["sourdough"],
-                &[("sourdough", "Sourdough bread leavened with wild yeast")],
-            )),
-            Ok(summary(
-                "Rust",
-                &["rust-programming"],
-                &[(
-                    "rust-programming",
-                    "Rust is a systems programming language focused on safety",
-                )],
-            )),
-            Ok(summary("Rust again", &["rust-programming"], &[])),
-        ]);
-        // The bread page's vectors are stored; the first rust page's store fails.
-        let embedder = FlakyEmbedder::new(false, 1..2);
-        let mut embeddings = Embeddings::prepare(&db, &embedder, 2000).await.unwrap();
-        let config = Config {
-            tags: TagConfig {
-                vocabulary_limit: 1,
-                ..TagConfig::default()
-            },
-            ..Config::default()
-        };
-        process_pending(
-            &mut db,
-            &FakeFetcher,
-            &llm,
-            Some(&mut embeddings),
-            &RunOptions {
-                config: &config,
-                lang: &LangMode::English,
-                filter: &Filter::default(),
-                limit: None,
-                budget: Budget::default(),
-                progress_to_stderr: false,
-                spent_elsewhere: (0, 0.0),
-            },
-        )
-        .await
-        .unwrap()
-        .into_result()
-        .unwrap();
-        assert_eq!(embeddings.errors, 1);
-        // With room for one tag, the second rust page was shown rust-programming,
-        // though its vector failed to store on the page that created it.
-        let seen = llm.seen_vocab.borrow();
-        assert!(seen[2].starts_with("rust-programming (1)"), "{}", seen[2]);
-        assert!(db.tags_missing_embedding("fake").unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn prepare_backfills_missing_vectors() {
-        let mut db = db_with(&["https://a.com/"]);
-        let llm = FakeLlm::new(vec![Ok(summary("T", &["alpha", "beta"], &[]))]);
-        run(&mut db, &llm).await.unwrap(); // without embeddings
-        assert_eq!(db.tags_missing_embedding("fake").unwrap().len(), 2);
-        let embeddings = Embeddings::prepare(&db, &FakeEmbedder, 2000).await.unwrap();
-        assert_eq!(embeddings.index.len(), 2);
-        assert!(db.pages_missing_embedding("fake").unwrap().is_empty());
+        // Two new tags per page by default.
+        assert_eq!(page_tag_names(&db), ["a", "b"]);
     }
 
     #[tokio::test]
@@ -1689,17 +1504,10 @@ mod tests {
             limit: None,
             budget,
             progress_to_stderr: false,
-            spent_elsewhere: (0, 0.0),
         };
-        let summary = process_pending(
-            &mut db,
-            &FakeFetcher,
-            &llm,
-            None::<&mut Embeddings<FakeEmbedder>>,
-            &options,
-        )
-        .await
-        .unwrap();
+        let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
+            .await
+            .unwrap();
         // 100 tokens per page: the third page reaches 300 of 250.
         assert_eq!(summary.stats.done, 3);
         assert!(
@@ -1737,17 +1545,10 @@ mod tests {
                 max_cost: None,
             },
             progress_to_stderr: false,
-            spent_elsewhere: (0, 0.0),
         };
-        let summary = process_pending(
-            &mut db,
-            &FakeFetcher,
-            &llm,
-            None::<&mut Embeddings<FakeEmbedder>>,
-            &options,
-        )
-        .await
-        .unwrap();
+        let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
+            .await
+            .unwrap();
         // After the first page (100 tokens), pages start while 100 used plus
         // 100 for each page running stays under 350: three more, not seven.
         assert_eq!(summary.stats.done, 4);
@@ -1768,8 +1569,8 @@ mod tests {
                 .map(|i| Ok(summary(&format!("P{i}"), &["t"], &[])))
                 .collect(),
         );
-        // 2,000 tokens already used before the first page, like filling in vectors.
-        llm.seen_vocab.borrow_mut().extend((0..20).map(|_| String::new()));
+        // 2,000 tokens already used before the first page.
+        llm.requests.set(20);
         let mut config = Config::default();
         config.run.sequential_start = 1;
         config.run.concurrency = 4;
@@ -1783,59 +1584,12 @@ mod tests {
                 max_cost: None,
             },
             progress_to_stderr: false,
-            spent_elsewhere: (0, 0.0),
         };
-        let summary = process_pending(
-            &mut db,
-            &FakeFetcher,
-            &llm,
-            None::<&mut Embeddings<FakeEmbedder>>,
-            &options,
-        )
-        .await
-        .unwrap();
+        let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
+            .await
+            .unwrap();
         // Pages cost 100 each, not 2,100: same as without the earlier 2,000.
         assert_eq!(summary.stats.done, 4);
-    }
-
-    #[tokio::test]
-    async fn tokens_spent_elsewhere_count_toward_the_budget() {
-        let urls: Vec<String> = (0..5).map(|i| format!("https://site{i}.com/")).collect();
-        let mut db = db_with(&urls.iter().map(String::as_str).collect::<Vec<_>>());
-        let llm = FakeLlm::new(
-            (0..5)
-                .map(|i| Ok(summary(&format!("P{i}"), &["t"], &[])))
-                .collect(),
-        );
-        let options = RunOptions {
-            config: &Config::default(),
-            lang: &LangMode::English,
-            filter: &Filter::default(),
-            limit: None,
-            budget: Budget {
-                max_tokens: Some(1_150),
-                max_cost: None,
-            },
-            progress_to_stderr: false,
-            // E.g. a failed embeddings setup.
-            spent_elsewhere: (1_000, 0.0),
-        };
-        let summary = process_pending(
-            &mut db,
-            &FakeFetcher,
-            &llm,
-            None::<&mut Embeddings<FakeEmbedder>>,
-            &options,
-        )
-        .await
-        .unwrap();
-        // 1,000 + 100 per page: the second page reaches 1,200 of 1,150.
-        assert_eq!(summary.stats.done, 2);
-        assert!(
-            matches!(&summary.stop, Some(Stop::Budget(reason)) if reason.contains("1200 of 1150")),
-            "{:?}",
-            summary.stop
-        );
     }
 
     #[tokio::test]
@@ -1859,17 +1613,10 @@ mod tests {
                 max_cost: Some(1.5),
             },
             progress_to_stderr: false,
-            spent_elsewhere: (0, 0.0),
         };
-        let summary = process_pending(
-            &mut db,
-            &FakeFetcher,
-            &llm,
-            None::<&mut Embeddings<FakeEmbedder>>,
-            &options,
-        )
-        .await
-        .unwrap();
+        let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
+            .await
+            .unwrap();
         assert_eq!(summary.stats.done, 2);
         assert!(
             matches!(&summary.stop, Some(Stop::Budget(reason)) if reason.contains("$1.60 of $1.50")),

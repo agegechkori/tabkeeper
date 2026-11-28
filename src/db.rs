@@ -6,9 +6,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::tags::TagRow;
 
 mod review;
-pub use review::{SplitPart, TagChange, TagInfo};
+pub use review::{AnalyzedPage, PageTags, SplitPart, TagChange, TagInfo};
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 11;
 
 /// Added in version 6: the tag review.
 const REVIEW_TABLES: &str = "
@@ -33,6 +33,26 @@ CREATE TABLE tag_decisions (
     created_at TEXT NOT NULL
 );
 ";
+
+/// Added in version 8: a tag's place in its page's list, the broadest topic
+/// first.
+const PAGE_TAG_POSITION_COLUMN: &str =
+    "ALTER TABLE page_tags ADD COLUMN position INTEGER NOT NULL DEFAULT 0;";
+
+/// Added in version 9: the tag review a revision belongs to, so that undo
+/// reverts a whole review (its retag and its tree placements) at once.
+const REVISION_REVIEW_COLUMN: &str = "ALTER TABLE revisions ADD COLUMN review INTEGER;";
+
+/// Added in version 10: the topics the tag review reads for a page, as JSON
+/// [[name, description], ...], frozen the first time a review sees the page.
+/// A review then never reads its own earlier output, so reviewing again
+/// gives the same tags.
+const REVIEW_TOPICS_COLUMN: &str = "ALTER TABLE pages ADD COLUMN review_topics TEXT;";
+
+/// Added in version 11: the page was summarized without tags (`tags.at_import
+/// = false`) and waits for the next tag review, which tags it from its title
+/// and summary before anything else.
+const TAGS_PENDING_COLUMN: &str = "ALTER TABLE pages ADD COLUMN tags_pending INTEGER NOT NULL DEFAULT 0;";
 
 /// Added in version 5: the page's own title, as in the browser tab or its
 /// HTML <title>, shown next to the model's title.
@@ -168,16 +188,16 @@ pub struct StatusCounts {
     pub unreachable: usize,
 }
 
+/// What a stored vector is of. Earlier versions also stored tag vectors
+/// ("tag"); nothing reads those.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingKind {
-    Tag,
     Page,
 }
 
 impl EmbeddingKind {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Tag => "tag",
             Self::Page => "page",
         }
     }
@@ -195,6 +215,18 @@ fn blob_to_vector(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+/// A page's tags in place of the ones it had, in order.
+fn replace_page_tags(tx: &rusqlite::Transaction, page_id: i64, tags: &[(String, i64)]) -> Result<()> {
+    tx.execute("DELETE FROM page_tags WHERE page_id = ?1", [page_id])?;
+    for (position, (raw, tag_id)) in tags.iter().enumerate() {
+        tx.execute(
+            "INSERT OR IGNORE INTO page_tags (page_id, raw_tag, resolved_tag_id, position) VALUES (?1, ?2, ?3, ?4)",
+            params![page_id, raw, tag_id, position as i64],
+        )?;
+    }
+    Ok(())
 }
 
 impl Db {
@@ -230,7 +262,7 @@ impl Db {
         let mut version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version == 0 {
             conn.execute_batch(&format!(
-                "BEGIN; {PAGES_TABLE} {PAGE_TITLE_COLUMN} {SCHEMA} {TREE_COLUMN} {RUNS_TABLE} {REVIEW_TABLES} COMMIT;"
+                "BEGIN; {PAGES_TABLE} {PAGE_TITLE_COLUMN} {SCHEMA} {TREE_COLUMN} {PAGE_TAG_POSITION_COLUMN} {RUNS_TABLE} {REVIEW_TABLES} {REVISION_REVIEW_COLUMN} {REVIEW_TOPICS_COLUMN} {TAGS_PENDING_COLUMN} COMMIT;"
             ))?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             version = SCHEMA_VERSION;
@@ -267,6 +299,34 @@ impl Db {
                  PRAGMA user_version = 7; COMMIT;"
             ))?;
             version = 7;
+        }
+        if version == 7 {
+            // Rows were added in the order the tags were given.
+            conn.execute_batch(&format!(
+                "BEGIN; {PAGE_TAG_POSITION_COLUMN}
+                 UPDATE page_tags SET position =
+                     (SELECT count(*) FROM page_tags y WHERE y.page_id = page_tags.page_id AND y.rowid < page_tags.rowid);
+                 PRAGMA user_version = 8; COMMIT;"
+            ))?;
+            version = 8;
+        }
+        if version == 8 {
+            conn.execute_batch(&format!(
+                "BEGIN; {REVISION_REVIEW_COLUMN} PRAGMA user_version = 9; COMMIT;"
+            ))?;
+            version = 9;
+        }
+        if version == 9 {
+            conn.execute_batch(&format!(
+                "BEGIN; {REVIEW_TOPICS_COLUMN} PRAGMA user_version = 10; COMMIT;"
+            ))?;
+            version = 10;
+        }
+        if version == 10 {
+            conn.execute_batch(&format!(
+                "BEGIN; {TAGS_PENDING_COLUMN} PRAGMA user_version = 11; COMMIT;"
+            ))?;
+            version = 11;
         }
         if version != SCHEMA_VERSION {
             bail!(
@@ -354,17 +414,24 @@ impl Db {
         kind: &str,
         error: &str,
     ) -> Result<()> {
-        self.save(page_id, "unreachable", Some((kind, error)), stub)
+        self.save(page_id, "unreachable", Some((kind, error)), stub, false)
     }
 
     /// Saves a stub note for a page that loaded but couldn't be summarized,
     /// e.g. a PDF, tagged `status/failed`.
     pub fn save_failed(&mut self, page_id: i64, stub: &PageResult, kind: &str, error: &str) -> Result<()> {
-        self.save(page_id, "failed", Some((kind, error)), stub)
+        self.save(page_id, "failed", Some((kind, error)), stub, false)
     }
 
     pub fn save_result(&mut self, page_id: i64, result: &PageResult) -> Result<()> {
-        self.save(page_id, "done", None, result)
+        self.save(page_id, "done", None, result, false)
+    }
+
+    /// Saves a page summarized without tags, by an import that leaves the
+    /// tags for later: it waits, untagged, for the next tag review to tag it
+    /// from its title and summary.
+    pub fn save_untagged_result(&mut self, page_id: i64, result: &PageResult) -> Result<()> {
+        self.save(page_id, "done", None, &PageResult { tags: &[], ..*result }, true)
     }
 
     fn save(
@@ -373,12 +440,13 @@ impl Db {
         status: &str,
         error: Option<(&str, &str)>,
         result: &PageResult,
+        tags_pending: bool,
     ) -> Result<()> {
         let (kind, message) = error.unzip();
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE pages SET status = ?2, error_kind = ?3, error = ?4, title = ?5, summary = ?6, lang = ?7,
-                              processed_at = ?8, page_title = ?9
+                              processed_at = ?8, page_title = ?9, tags_pending = ?10
              WHERE id = ?1",
             params![
                 page_id,
@@ -389,16 +457,74 @@ impl Db {
                 result.summary,
                 result.lang,
                 now(),
-                result.page_title
+                result.page_title,
+                tags_pending
             ],
         )?;
-        tx.execute("DELETE FROM page_tags WHERE page_id = ?1", [page_id])?;
-        for (raw, tag_id) in result.tags {
-            tx.execute(
-                "INSERT OR IGNORE INTO page_tags (page_id, raw_tag, resolved_tag_id) VALUES (?1, ?2, ?3)",
-                params![page_id, raw, tag_id],
-            )?;
+        replace_page_tags(&tx, page_id, result.tags)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Gives a page waiting for tags its tags: (raw tag as the model wrote
+    /// it, tag id), the broad topic first, or none if the model couldn't tag
+    /// it. Either way it waits no more.
+    pub fn tag_waiting_page(&mut self, page_id: i64, tags: &[(String, i64)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        replace_page_tags(&tx, page_id, tags)?;
+        tx.execute("UPDATE pages SET tags_pending = 0 WHERE id = ?1", [page_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Summarized pages waiting for tags, in the order they were added.
+    pub fn pages_waiting_for_tags(&self) -> Result<Vec<DonePage>> {
+        self.pages_where("status = 'done' AND tags_pending = 1")
+    }
+
+    pub fn count_waiting_for_tags(&self) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pages WHERE status = 'done' AND tags_pending = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n)?)
+    }
+
+    /// Fails if a review has seen the archive: frozen review topics, an
+    /// applied change, or a tag that is locked or in the tree.
+    pub fn ensure_unreviewed(&self) -> Result<()> {
+        let reviewed: i64 = self.conn.query_row(
+            "SELECT (SELECT count(*) FROM pages WHERE review_topics IS NOT NULL)
+                  + (SELECT count(*) FROM revisions)
+                  + (SELECT count(*) FROM tags WHERE locked = 1 OR parent_id IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        if reviewed > 0 {
+            bail!("this archive has been reviewed; tag pages again only in one no review has seen");
         }
+        Ok(())
+    }
+
+    /// Removes the summarized pages' tags, the tags and aliases no page uses
+    /// any more, and the stored vectors they and the pages had, and marks the
+    /// pages as waiting for tags, as if the import had left the tags for
+    /// later. The stub pages keep their status tags. Only for an archive no
+    /// review has seen, whose tags are all the import's: a review's tags,
+    /// tree, locks and undo history would be lost.
+    pub fn forget_import_tags(&mut self) -> Result<()> {
+        self.ensure_unreviewed()?;
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM page_tags WHERE page_id IN (SELECT id FROM pages WHERE status = 'done');
+             DELETE FROM tag_aliases WHERE tag_id NOT IN (SELECT resolved_tag_id FROM page_tags);
+             DELETE FROM tags WHERE id NOT IN (SELECT resolved_tag_id FROM page_tags);
+             DELETE FROM embeddings WHERE kind = 'tag' AND ref_id NOT IN (SELECT id FROM tags);
+             DELETE FROM embeddings WHERE kind = 'page'
+                 AND ref_id IN (SELECT id FROM pages WHERE status = 'done');
+             UPDATE pages SET tags_pending = 1 WHERE status = 'done';",
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -493,11 +619,15 @@ impl Db {
     /// Pages that get a note: done ones, and the unreachable and failed ones,
     /// which get stub notes.
     pub fn note_pages(&self) -> Result<Vec<DonePage>> {
-        let mut stmt = self.conn.prepare(
+        self.pages_where("status != 'pending'")
+    }
+
+    fn pages_where(&self, condition: &str) -> Result<Vec<DonePage>> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT id, url, source, ifnull(title, url), ifnull(summary, ''), lang, note_file,
                     ifnull(processed_at, added_at), ifnull(page_title, browser_title)
-             FROM pages WHERE status != 'pending' ORDER BY id",
-        )?;
+             FROM pages WHERE {condition} ORDER BY id"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok(DonePage {
                 id: r.get(0)?,
@@ -559,10 +689,10 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Done pages without a single tag.
+    /// Done pages without a single tag, not counting those waiting for tags.
     pub fn untagged_pages(&self) -> Result<usize> {
         let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM pages p WHERE p.status = 'done'
+            "SELECT COUNT(*) FROM pages p WHERE p.status = 'done' AND p.tags_pending = 0
              AND NOT EXISTS (SELECT 1 FROM page_tags pt WHERE pt.page_id = p.id)",
             [],
             |r| r.get(0),
@@ -658,22 +788,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Text to embed for every tag that has no vector for `model` yet.
-    pub fn tags_missing_embedding(&self, model: &str) -> Result<Vec<(i64, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT t.id, t.name, t.description FROM tags t
-             WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.kind = 'tag' AND e.ref_id = t.id AND e.model = ?1)
-             ORDER BY t.id",
-        )?;
-        let rows = stmt.query_map([model], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                tag_embedding_text(&r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?.as_deref()),
-            ))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     /// Text to embed for every done page that has no vector for `model` yet.
     pub fn pages_missing_embedding(&self, model: &str) -> Result<Vec<(i64, String)>> {
         let mut stmt = self.conn.prepare(
@@ -746,15 +860,6 @@ fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     result.context("upgrading the database to version 3")?;
     Ok(())
-}
-
-/// What is embedded for a tag: its name, which is kebab-case, plus its description.
-pub fn tag_embedding_text(name: &str, description: Option<&str>) -> String {
-    let words = name.replace('-', " ");
-    match description {
-        Some(d) if !d.trim().is_empty() => format!("{words}: {}", d.trim()),
-        _ => words,
-    }
 }
 
 /// What is embedded for a processed page: its title and summary.
@@ -843,26 +948,6 @@ mod tests {
     #[test]
     fn embeddings_round_trip_and_missing_lists() {
         let mut db = Db::open_in_memory().unwrap();
-        let rust = db
-            .create_tag("rust-programming", Some("The Rust language"))
-            .unwrap();
-        let go = db.create_tag("go", None).unwrap();
-        db.put_embedding(EmbeddingKind::Tag, rust, "m", &[0.6, -0.8])
-            .unwrap();
-        assert_eq!(
-            db.embeddings(EmbeddingKind::Tag, "m").unwrap(),
-            [(rust, vec![0.6, -0.8])]
-        );
-        assert_eq!(db.tags_missing_embedding("m").unwrap(), [(go, "go".to_string())]);
-        // A different model needs its own vectors.
-        assert_eq!(
-            db.tags_missing_embedding("other").unwrap(),
-            [
-                (rust, "rust programming: The Rust language".to_string()),
-                (go, "go".to_string())
-            ]
-        );
-
         db.add_page("https://a.com/", "https://a.com/", None, "import")
             .unwrap();
         let page = db.pending_pages().unwrap()[0].id;
@@ -885,6 +970,15 @@ mod tests {
             db.pages_missing_embedding("m").unwrap(),
             [(page, "T\nS.".to_string())]
         );
+        db.put_embedding(EmbeddingKind::Page, page, "m", &[0.6, -0.8])
+            .unwrap();
+        assert_eq!(
+            db.embeddings(EmbeddingKind::Page, "m").unwrap(),
+            [(page, vec![0.6, -0.8])]
+        );
+        assert!(db.pages_missing_embedding("m").unwrap().is_empty());
+        // A different model needs its own vectors.
+        assert_eq!(db.pages_missing_embedding("other").unwrap().len(), 1);
     }
 
     /// The version 2 schema, as released in phase 2a.
@@ -896,6 +990,28 @@ mod tests {
             error TEXT, title TEXT, summary TEXT, lang TEXT, note_file TEXT UNIQUE, added_at TEXT NOT NULL,
             processed_at TEXT
         );";
+
+    #[test]
+    fn migrates_version_seven_keeping_the_order_of_page_tags() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        {
+            let conn = Connection::open(file.path()).unwrap();
+            conn.execute_batch(&format!(
+                "{PAGES_TABLE} {PAGE_TITLE_COLUMN} {SCHEMA} {TREE_COLUMN} {RUNS_TABLE} {REVIEW_TABLES}
+                 INSERT INTO pages (id, url, original_url, source, status, title, summary, note_file, added_at,
+                                    processed_at)
+                 VALUES (7, 'https://a.com/', 'https://a.com/', 'import', 'done', 'T', 'S.', 't.md', 'x', 'y');
+                 INSERT INTO tags (id, name, created_at) VALUES (1, 'zeta', 'x'), (2, 'alpha', 'x');
+                 INSERT INTO page_tags VALUES (7, 'zeta', 1);
+                 INSERT INTO page_tags VALUES (7, 'alpha', 2);
+                 PRAGMA user_version = 7;"
+            ))
+            .unwrap();
+        }
+        let db = Db::open(file.path()).unwrap();
+        // The order the tags were added in, not the order of their names.
+        assert_eq!(db.analyzed_pages().unwrap()[0].tags, ["zeta", "alpha"]);
+    }
 
     #[test]
     fn migrates_version_two_keeping_pages_and_tags() {

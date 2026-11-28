@@ -67,7 +67,7 @@ With thousands of tabs, most are discarded or unloaded by the browser, so page c
 - **Server-specific options:** `[llm.extra_body]` merges extra fields into every request. On Ollama, `reasoning_effort = "none"` turns off a thinking model's reasoning; in testing, that took `qwen3:4b` from about 3 minutes to about 10 seconds per page.
 - **Separate models per stage:** per-page summaries, embeddings and the end-of-run tag reconciliation can each use a different model, e.g. a fast model for pages and a stronger one, or thinking turned on, for the one-time reconciliation.
 - **URL-only mode:** each provider has a capability flag saying whether its model can fetch pages itself (Anthropic web fetch, Gemini URL context, OpenAI web search). If the model can't fetch the page, the tool automatically sends the content instead.
-- **Prompt layout:** instructions and the tag vocabulary come first in the prompt, so providers that cache repeated prompt prefixes charge less for them.
+- **Prompt layout:** the instructions come first in the prompt and are the same for every page, so servers that cache repeated prompt prefixes (Ollama, and providers that charge less for them) skip re-reading them.
 - **`--batch` mode:** uses the Anthropic and OpenAI batch APIs, which cost about 50% less and return results asynchronously.
 - **Throughput and cost controls:**
   - a global concurrency limit, with rate limiting via `governor` and `Retry-After` handling
@@ -179,7 +179,7 @@ Model
   Speed       2.1 s per page (4 at a time) · 140 output tokens/s
   Time        a summary request took 7.9 s, including any wait in the server's queue · a fetch 0.4 s
   Cost        $0.00 (local)
-  Page limits 412 pages cut to fit max_input_chars (12,000)
+  Page limits 412 pages cut to fit max_input_chars (4,000)
               5 rejected as too long for the model
               9 failed after two invalid replies
   URL-only    0 pages (the model can't fetch pages itself)
@@ -218,7 +218,7 @@ Tokens and cost are shown per stage (summaries, embeddings, tag review) and in t
 **Warnings**, printed only when a problem is detected:
 - **Thinking left on:** "Average 2,100 output tokens per page; the model may be thinking. On Ollama, set `reasoning_effort = "none"`."
 - **Model not fully on the GPU:** "Only 60% of the model is on the GPU; a smaller model or a shorter context would be much faster."
-- **Pages being cut:** "30% of pages were cut to fit `max_input_chars`; consider raising it if your model's context allows."
+- **Pages being cut** (only with `max_input_chars` set below its default of 4,000): "30% of pages were cut to fit `max_input_chars`; consider raising it if your model's context allows."
 - **Model context too small:** "Prompts average 7,900 tokens but the model's context is 8k; some pages may be cut off by the server without an error."
 - **Many retries:** "12% of replies were invalid JSON; try `structured_output = "json_schema"` or a larger model."
 

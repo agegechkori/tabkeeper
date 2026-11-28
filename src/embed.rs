@@ -22,6 +22,11 @@ pub trait Embedder {
     }
 }
 
+/// Fails if the embeddings server or model can't be used.
+pub async fn check<E: Embedder>(embedder: &E) -> Result<()> {
+    embedder.embed(&["tabkeeper".to_string()]).await.map(drop)
+}
+
 /// Client for the `/embeddings` endpoint of OpenAI-compatible servers
 /// (Ollama, LM Studio, llama.cpp, vLLM, OpenAI).
 pub struct OpenAiEmbedder {
@@ -29,6 +34,8 @@ pub struct OpenAiEmbedder {
     url: String,
     model: String,
     api_key: Option<String>,
+    /// Retries after a failed request, as for chat requests (`llm.retries`).
+    retries: u32,
     usage: UsageCounter,
 }
 
@@ -49,6 +56,7 @@ impl OpenAiEmbedder {
             url: format!("{}/embeddings", base_url.trim_end_matches('/')),
             model: config.model.clone(),
             api_key,
+            retries: llm.retries,
             usage: UsageCounter::default(),
         })
     }
@@ -59,28 +67,61 @@ impl Embedder for OpenAiEmbedder {
         &self.model
     }
 
+    /// Retries connection errors, timeouts, HTTP 429 and server errors with
+    /// increasing waits, as chat requests do. One timeout under load (a busy
+    /// server loading the embeddings model) otherwise left a review without
+    /// embeddings, and so without its vocabulary step.
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        self.usage.update(|u| u.requests += 1);
-        let started = std::time::Instant::now();
-        let mut request = self
-            .client
-            .post(&self.url)
-            .json(&json!({"model": self.model, "input": texts}));
-        if let Some(key) = &self.api_key {
-            request = request.bearer_auth(key);
-        }
-        let response = request
-            .send()
-            .await
-            .with_context(|| format!("calling {}", self.url))?;
-        let status = response.status();
-        let text = response.text().await?;
-        if !status.is_success() {
-            bail!(
-                "embeddings server returned HTTP {status}: {}",
-                crate::extract::truncate_chars(text.trim(), 300)
-            );
-        }
+        let mut attempt = 0;
+        let (text, started) = loop {
+            self.usage.update(|u| u.requests += 1);
+            let started = std::time::Instant::now();
+            let mut request = self
+                .client
+                .post(&self.url)
+                .json(&json!({"model": self.model, "input": texts}));
+            if let Some(key) = &self.api_key {
+                request = request.bearer_auth(key);
+            }
+            let (error, wait) = match request.send().await {
+                Err(err) => (
+                    anyhow::Error::new(err).context(format!("calling {}", self.url)),
+                    None,
+                ),
+                Ok(response) => {
+                    let status = response.status();
+                    let wait = crate::fetch::retry_after(&response);
+                    match response.text().await {
+                        Err(err) => {
+                            let error = anyhow::Error::new(err)
+                                .context(format!("reading the response from {}", self.url));
+                            (error, wait)
+                        }
+                        Ok(text) if status.is_success() => break (text, started),
+                        Ok(text) => {
+                            let message = format!(
+                                "embeddings server returned HTTP {status}: {}",
+                                crate::extract::truncate_chars(text.trim(), 300)
+                            );
+                            if status.as_u16() != 429 && !status.is_server_error() {
+                                bail!(message);
+                            }
+                            (anyhow!(message), wait)
+                        }
+                    }
+                }
+            };
+            if attempt >= self.retries {
+                return Err(error.context(format!("gave up after {} attempts", attempt + 1)));
+            }
+            tokio::time::sleep(
+                wait.unwrap_or_else(|| crate::fetch::backoff(attempt))
+                    .min(Duration::from_secs(60)),
+            )
+            .await;
+            attempt += 1;
+            self.usage.update(|u| u.retries += 1);
+        };
         let vectors = parse_embeddings(&text, texts.len())?;
         if let Ok(value) = serde_json::from_str::<Value>(&text) {
             self.usage.update(|u| {
@@ -136,41 +177,6 @@ pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// Tag vectors kept in memory for similarity search. A brute-force scan is
-/// fast enough for tens of thousands of tags.
-#[derive(Default)]
-pub struct TagIndex {
-    vectors: Vec<(i64, Vec<f32>)>,
-}
-
-impl TagIndex {
-    pub fn new(vectors: Vec<(i64, Vec<f32>)>) -> Self {
-        Self { vectors }
-    }
-
-    pub fn insert(&mut self, tag_id: i64, vector: Vec<f32>) {
-        self.vectors.retain(|(id, _)| *id != tag_id);
-        self.vectors.push((tag_id, vector));
-    }
-
-    pub fn len(&self) -> usize {
-        self.vectors.len()
-    }
-
-    /// Tag ids ordered by similarity to `query`, most similar first, among
-    /// the tags `keep` accepts.
-    pub fn nearest(&self, query: &[f32], limit: usize, keep: impl Fn(i64) -> bool) -> Vec<i64> {
-        let mut scored: Vec<(f32, i64)> = self
-            .vectors
-            .iter()
-            .filter(|(id, v)| v.len() == query.len() && keep(*id))
-            .map(|(id, v)| (similarity(query, v), *id))
-            .collect();
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        scored.into_iter().take(limit).map(|(_, id)| id).collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,17 +192,5 @@ mod tests {
     fn rejects_wrong_count() {
         assert!(parse_embeddings(r#"{"data":[]}"#, 1).is_err());
         assert!(parse_embeddings(r#"{"error":"model not found"}"#, 1).is_err());
-    }
-
-    #[test]
-    fn nearest_orders_by_similarity() {
-        let mut index = TagIndex::new(vec![(1, vec![1.0, 0.0]), (2, vec![0.0, 1.0])]);
-        index.insert(3, normalized(vec![1.0, 1.0]));
-        index.insert(1, vec![1.0, 0.0]); // replacing keeps one entry per tag
-        assert_eq!(index.len(), 3);
-        assert_eq!(index.nearest(&[1.0, 0.0], 2, |_| true), [1, 3]);
-        assert_eq!(index.nearest(&[1.0, 0.0], 5, |id| id != 1), [3, 2]);
-        // Vectors from a model with other dimensions are never compared.
-        assert!(index.nearest(&[1.0, 0.0, 0.0], 5, |_| true).is_empty());
     }
 }

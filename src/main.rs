@@ -7,6 +7,7 @@ mod fetch;
 mod filter;
 mod import;
 mod llm;
+mod meanings;
 mod pipeline;
 mod progress;
 mod reconcile;
@@ -16,6 +17,7 @@ mod tags;
 mod tree;
 mod urls;
 mod usage;
+mod vocab;
 
 use std::collections::HashSet;
 use std::io::IsTerminal;
@@ -91,6 +93,11 @@ enum Command {
         /// Maximum tags per page, overriding tags.max_per_page.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         max_tags: Option<u32>,
+        /// Summaries now, tags later: write only titles and summaries, with no
+        /// tag review at the end; `tabkeeper revise-tags` tags the pages from
+        /// them before it reviews the tags. Overrides tags.at_import.
+        #[arg(long)]
+        tags_later: bool,
         /// Apply the tag review's changes at the end of the run without asking.
         #[arg(long)]
         yes: bool,
@@ -100,7 +107,8 @@ enum Command {
     },
     /// Review the tags: merge duplicates, split ambiguous tags and, with
     /// hierarchical tags, put new tags in the tag tree. You approve the
-    /// changes; `tabkeeper undo` reverts them.
+    /// changes; `tabkeeper undo` reverts them. Pages imported with
+    /// --tags-later are tagged first, from their titles and summaries.
     ReviseTags {
         /// Apply the changes without asking.
         #[arg(long)]
@@ -121,6 +129,24 @@ enum Command {
     },
     /// Show which config file is used, and an example config.
     Config,
+    /// Send recorded review requests again and print each with its new reply
+    /// (for experiments). FILE has one JSON line per request, as a review
+    /// writes them to the TABKEEPER_TRACE file: name, system, user, schema.
+    #[command(hide = true)]
+    Replay {
+        file: PathBuf,
+        /// Send each request's recorded system prompt, not the current
+        /// prompt for its name.
+        #[arg(long)]
+        recorded_prompts: bool,
+    },
+    /// Forget the import's tags and tag the pages again from their titles
+    /// and summaries, as the tag review first does for pages imported with
+    /// --tags-later (for experiments: what the review gets from an import
+    /// that leaves the tags for later). Only for an archive no review has
+    /// seen.
+    #[command(hide = true)]
+    TagFromSummaries,
 }
 
 #[tokio::main]
@@ -159,17 +185,22 @@ async fn run(cli: Cli) -> Result<()> {
             json,
             concurrency,
             max_tags,
+            tags_later,
             yes,
             taxonomy,
         } => {
             if taxonomy.is_some() {
                 config.tags.taxonomy = taxonomy;
             }
+            if tags_later {
+                config.tags.at_import = false;
+            }
             // A broken taxonomy file is found before the run, not after it,
             // if the review at the end will build the tree.
             if let Some(path) = &config.tags.taxonomy
                 && config.tags.style == config::TagStyle::Hierarchical
                 && config.reconcile.at_end_of_run
+                && config.tags.at_import
             {
                 tree::Taxonomy::load(path)?;
             }
@@ -220,19 +251,23 @@ async fn run(cli: Cli) -> Result<()> {
                 ));
             }
 
-            let fetcher = fetch::HttpFetcher::new(&config.fetch)?;
+            let fetcher = fetch::CachedFetcher::new(
+                fetch::HttpFetcher::new(&config.fetch)?,
+                std::env::var_os(fetch::PAGE_CACHE_VAR).map(Into::into),
+            );
             let llm = llm::OpenAiCompatible::new(&config.llm)?;
             say(&format!(
                 "Using model {} at {}.",
                 config.llm.model, config.llm.base_url
             ));
 
-            // Embeddings are optional: any problem setting them up is a warning,
-            // and the model is shown the most used tags instead.
+            // Embeddings are optional: any problem with them is a warning, and
+            // the tag review then leaves the tags as they are. Only the review
+            // uses them; checking them here says so before the pages start.
             let unavailable = |err: anyhow::Error| {
                 say(&format!(
                     "Warning: embeddings are unavailable ({err:#}).\n\
-                     The model will be shown the most used tags instead of the most relevant ones. \
+                     The tag review needs them to build the tag vocabulary. \
                      If the embedding model is missing on Ollama, run: ollama pull {}",
                     config.embeddings.model
                 ))
@@ -244,27 +279,21 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 None
             };
-            let mut embeddings = None;
+            let mut embed_errors = 0;
             if let Some(embedder) = &embedder {
-                match pipeline::Embeddings::prepare(&db, embedder, config.embeddings.page_chars).await {
-                    Ok(e) => {
-                        say(&format!(
-                            "Using embedding model {} to pick relevant tags.",
-                            config.embeddings.model
-                        ));
-                        embeddings = Some(e);
+                match embed::check(embedder).await {
+                    Ok(()) => say(&format!(
+                        "Using embedding model {} for the tag review.",
+                        config.embeddings.model
+                    )),
+                    Err(err) => {
+                        embed_errors = 1;
+                        unavailable(err);
                     }
-                    Err(err) => unavailable(err),
                 }
             }
 
             let budget = pipeline::Budget { max_tokens, max_cost };
-            // An embeddings setup that failed partway still spent tokens: count
-            // them toward the budget, since the run only tracks working embeddings.
-            let failed_setup = match (&embedder, &embeddings) {
-                (Some(embedder), None) => embed::Embedder::usage(embedder),
-                _ => usage::StageUsage::default(),
-            };
             let options = pipeline::RunOptions {
                 config: &config,
                 lang: &lang,
@@ -272,39 +301,37 @@ async fn run(cli: Cli) -> Result<()> {
                 limit,
                 budget,
                 progress_to_stderr: json,
-                spent_elsewhere: (
-                    failed_setup.total_tokens(),
-                    failed_setup.input_tokens as f64 * config.embeddings.price_per_mtok / 1e6,
-                ),
             };
-            let result =
-                pipeline::process_pending(&mut db, &fetcher, &llm, embeddings.as_mut(), &options).await;
+            let result = pipeline::process_pending(&mut db, &fetcher, &llm, &options).await;
 
             // Render and report whatever was finished, even if the run stopped early.
             render::render_all(&db, &cli.out, config.notes.title, config.tags.style)?;
             let mut summary = result?;
             // A run stopped by an error skips the review, which would make
             // more model requests; so does a run with a budget, which the
-            // review could take it over.
+            // review could take it over. With the tags left for later, the
+            // review comes later too.
             let budgeted = max_tokens.is_some() || max_cost.is_some();
-            if config.reconcile.at_end_of_run && summary.stop.is_none() && budgeted {
+            let review_now =
+                config.reconcile.at_end_of_run && config.tags.at_import && summary.stop.is_none();
+            if review_now && budgeted {
                 say(
                     "The tag review was skipped because of --max-tokens/--max-cost; run `tabkeeper revise-tags` for it.",
                 );
             }
-            let review = if config.reconcile.at_end_of_run && summary.stop.is_none() && !budgeted {
-                let review = review_tags(&mut db, &config, yes, &say).await;
+            let review = if review_now && !budgeted {
+                let review = review_tags(&mut db, &config, yes, false, json, &say).await;
                 render::render_all(&db, &cli.out, config.notes.title, config.tags.style)?;
                 Some(review)
             } else {
                 None
             };
-            let embed_usage = match (&embedder, &embeddings) {
-                (Some(embedder), Some(e)) => Some((embed::Embedder::usage(embedder), e.errors)),
-                // The setup failed: report what it used, and count the failure.
-                (Some(_), None) if failed_setup.requests > 0 => Some((failed_setup.clone(), 1)),
-                _ => None,
-            };
+            // The import embeds nothing but the check: the report only
+            // mentions embeddings if they didn't work.
+            let embed_usage = embedder
+                .as_ref()
+                .filter(|_| embed_errors > 0)
+                .map(|e| (embed::Embedder::usage(e), embed_errors));
             let ctx = report::RunContext {
                 started_at: &started_at,
                 started,
@@ -338,19 +365,22 @@ async fn run(cli: Cli) -> Result<()> {
                 config.tags.taxonomy = taxonomy;
             }
             let mut db = open_db(&cli.out)?;
-            let review = review_tags(&mut db, &config, yes, &|text: &str| println!("{text}")).await;
+            let review = review_tags(&mut db, &config, yes, true, false, &|text: &str| {
+                println!("{text}")
+            })
+            .await;
             finish(&db, &cli.out, &config)?;
             if let Some(error) = &review.error {
                 bail!("the tag review failed: {error}");
             }
             println!("Tag review: {}.", review.line());
-            match review.revisions[..] {
-                [] => {}
-                [revision] => println!("To revert it: tabkeeper undo (revision {revision})."),
-                _ => println!(
-                    "To revert it: tabkeeper undo, once for each of the {} revisions (the tree, then merges and splits).",
-                    review.revisions.len()
-                ),
+            if !review.revisions.is_empty() {
+                let ids: Vec<String> = review.revisions.iter().map(i64::to_string).collect();
+                println!(
+                    "To revert it: tabkeeper undo (revision{} {}).",
+                    if ids.len() == 1 { "" } else { "s" },
+                    ids.join(" and ")
+                );
             }
             if let Some(error) = &review.tree_error {
                 bail!("putting tags in the tree failed: {error}");
@@ -358,10 +388,18 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Undo => {
             let mut db = open_db(&cli.out)?;
-            match db.undo_last_revision()? {
-                Some((revision, changes)) => {
+            match db
+                .undo_last_review()
+                .context("the undo failed, so nothing was changed")?
+            {
+                Some((revisions, changes)) => {
                     finish(&db, &cli.out, &config)?;
-                    println!("Undid tag review revision {revision} ({changes} changes).");
+                    let ids: Vec<String> = revisions.iter().map(i64::to_string).collect();
+                    println!(
+                        "Undid the last tag review: revision{} {} ({changes} changes).",
+                        if revisions.len() == 1 { "" } else { "s" },
+                        ids.join(" and ")
+                    );
                 }
                 None => println!("No tag review to undo."),
             }
@@ -383,6 +421,22 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Command::Replay {
+            file,
+            recorded_prompts,
+        } => replay(&config, &file, recorded_prompts).await?,
+        Command::TagFromSummaries => {
+            let mut db = open_db(&cli.out)?;
+            let llm = llm::OpenAiCompatible::new(&config.llm)?;
+            db.forget_import_tags()?;
+            let pass = pipeline::tag_waiting_pages(&mut db, &llm, &config, false).await;
+            render::render_all(&db, &cli.out, config.notes.title, config.tags.style)?;
+            let pass = pass?;
+            println!(
+                "Tagged {} pages from their titles and summaries; {} failed and have no tags.",
+                pass.tagged, pass.failed
+            );
+        }
         Command::Config => {
             match (&config_path, config::default_path()) {
                 (Some(p), _) => println!("Using config file {}.", p.display()),
@@ -398,14 +452,82 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// Sends the review requests of a trace file again, `run.concurrency` at a
+/// time, and prints each line with the new reply or error in place of the
+/// old one, in the file's order, and the request's time in `seconds`. A
+/// request gets the current system prompt
+/// for its name unless `recorded_prompts` is set or the prompt is made per
+/// request.
+async fn replay(config: &Config, file: &Path, recorded_prompts: bool) -> Result<()> {
+    use futures_util::stream::{self, StreamExt};
+    use llm::Reviewer;
+    let text = std::fs::read_to_string(file).with_context(|| format!("couldn't read {}", file.display()))?;
+    let mut cases: Vec<serde_json::Value> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let case: serde_json::Value = serde_json::from_str(line)
+            .with_context(|| format!("line {} of {} isn't JSON", n + 1, file.display()))?;
+        if !case["schema"].is_object() {
+            bail!("line {} of {} has no schema", n + 1, file.display());
+        }
+        cases.push(case);
+    }
+    let reviewer = llm::OpenAiCompatible::new(&config.reconcile.llm_config(&config.llm))?;
+    let reviewer = &reviewer;
+    let mut replies = stream::iter(cases.into_iter().map(|mut case| async move {
+        let name = case["name"].as_str().unwrap_or_default().to_string();
+        let user = case["user"].as_str().unwrap_or_default().to_string();
+        let system = match vocab::system_prompt(&name, config.tags.max_per_page) {
+            Some(current) if !recorded_prompts => current,
+            _ => case["system"].as_str().unwrap_or_default().to_string(),
+        };
+        let started = std::time::Instant::now();
+        let result = reviewer
+            .ask_json(&system, &user, &name, case["schema"].clone())
+            .await;
+        // Retries included: a request's own time, which a run's wall-clock
+        // time hides (concurrency, other work on the machine).
+        let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        if let Some(fields) = case.as_object_mut() {
+            fields.remove("reply");
+            fields.remove("error");
+            fields.insert("system".to_string(), serde_json::json!(system));
+            fields.insert("seconds".to_string(), serde_json::json!(seconds));
+            match result {
+                Ok(reply) => fields.insert("reply".to_string(), reply),
+                Err(err) => fields.insert("error".to_string(), serde_json::json!(format!("{err:#}"))),
+            };
+        }
+        case
+    }))
+    .buffered(config.run.concurrency.max(1));
+    while let Some(case) = replies.next().await {
+        println!("{case}");
+    }
+    Ok(())
+}
+
 /// Runs the tag review and asks which changes to apply: first merges and
 /// splits, then, with hierarchical tags, where tags go in the tree, which
 /// needs the merged and split tags. A failure is reported, not returned: the
 /// run's pages are saved either way.
-async fn review_tags(db: &mut Db, config: &Config, yes: bool, say: &dyn Fn(&str)) -> report::ReviewReport {
+/// `on_demand`: run by `revise-tags` rather than at the end of an import.
+/// `progress_to_stderr`: progress lines go to stderr, as `say` sends them.
+async fn review_tags(
+    db: &mut Db,
+    config: &Config,
+    yes: bool,
+    on_demand: bool,
+    progress_to_stderr: bool,
+    say: &dyn Fn(&str),
+) -> report::ReviewReport {
     let llm_config = config.reconcile.llm_config(&config.llm);
     let mut outcome = report::ReviewReport {
         model: llm_config.model.clone(),
+        // Without one, each revision is undone on its own.
+        review: db.next_review().ok(),
         ..Default::default()
     };
     let reviewer = match llm::OpenAiCompatible::new(&llm_config) {
@@ -415,8 +537,14 @@ async fn review_tags(db: &mut Db, config: &Config, yes: bool, say: &dyn Fn(&str)
             return outcome;
         }
     };
-    // Without embeddings, only plural/singular pairs are checked. Vectors
-    // missing from earlier runs are filled in first: splits need page vectors.
+    // Pages imported without tags get them first, as their import would
+    // have given them; the review reads them as it reads an import's tags.
+    // Until every one of them is tagged, the review waits.
+    if let Err(err) = tag_waiting(db, config, progress_to_stderr, say, &mut outcome).await {
+        outcome.error = Some(format!("{err:#}"));
+        return outcome;
+    }
+    // Without embeddings, only plural/singular pairs are checked.
     let embedder = if config.embeddings.enabled {
         embed::OpenAiEmbedder::new(&config.embeddings, &config.llm).ok()
     } else {
@@ -424,7 +552,7 @@ async fn review_tags(db: &mut Db, config: &Config, yes: bool, say: &dyn Fn(&str)
     };
     let mut usable = embedder.as_ref();
     if let Some(e) = usable {
-        if let Err(err) = pipeline::Embeddings::prepare(db, e, config.embeddings.page_chars).await {
+        if let Err(err) = embed::check(e).await {
             say(&format!(
                 "Warning: embeddings are unavailable ({err:#}); the review only checks plural/singular pairs."
             ));
@@ -432,29 +560,38 @@ async fn review_tags(db: &mut Db, config: &Config, yes: bool, say: &dyn Fn(&str)
         }
     }
 
-    match reconcile::review(db, &reviewer, usable, &config.reconcile, say).await {
-        Ok(review) => {
-            outcome.merge_candidates = review.merge_candidates;
-            outcome.split_candidates = review.split_candidates;
-            if usable_or_fail(
-                &mut outcome,
-                &review.failed_requests,
-                review.proposed.is_empty(),
-                false,
-                say,
-            ) {
-                decide_and_apply(
-                    db,
-                    &review.proposed,
-                    "The tag review proposes these changes:",
-                    yes,
-                    say,
-                    &mut outcome,
-                    false,
-                );
+    if config.reconcile.vocabulary {
+        match usable {
+            None => say("Building the vocabulary needs embeddings; the tags were left as they are."),
+            Some(embedder) => {
+                vocabulary_review(db, config, &reviewer, embedder, yes, on_demand, say, &mut outcome).await
             }
         }
-        Err(err) => outcome.error = Some(format!("{err:#}")),
+    } else {
+        match reconcile::review(db, &reviewer, usable, &config.reconcile, say).await {
+            Ok(review) => {
+                outcome.merge_candidates = review.merge_candidates;
+                outcome.split_candidates = review.split_candidates;
+                if usable_or_fail(
+                    &mut outcome,
+                    &review.failed_requests,
+                    review.proposed.is_empty(),
+                    false,
+                    say,
+                ) {
+                    decide_and_apply(
+                        db,
+                        &review.proposed,
+                        "The tag review proposes these changes:",
+                        yes,
+                        say,
+                        &mut outcome,
+                        false,
+                    );
+                }
+            }
+            Err(err) => outcome.error = Some(format!("{err:#}")),
+        }
     }
 
     if config.tags.style == config::TagStyle::Hierarchical && outcome.error.is_none() {
@@ -518,6 +655,242 @@ async fn review_tags(db: &mut Db, config: &Config, yes: bool, say: &dyn Fn(&str)
     outcome.usage = llm::Reviewer::usage(&reviewer);
     outcome.embed_usage = embedder.as_ref().map(embed::Embedder::usage).unwrap_or_default();
     outcome
+}
+
+/// Tags the pages an import summarized without tags, from their titles and
+/// summaries, with the import's model (`[llm]`), and records it in `outcome`.
+async fn tag_waiting(
+    db: &mut Db,
+    config: &Config,
+    progress_to_stderr: bool,
+    say: &dyn Fn(&str),
+    outcome: &mut report::ReviewReport,
+) -> Result<()> {
+    let waiting = db.count_waiting_for_tags()?;
+    if waiting == 0 {
+        return Ok(());
+    }
+    say(&format!(
+        "Tagging {} from their titles and summaries, with {}.",
+        reconcile::count(waiting, "page", "pages"),
+        config.llm.model
+    ));
+    let tagger = llm::OpenAiCompatible::new(&config.llm)?;
+    let pass = pipeline::tag_waiting_pages(db, &tagger, config, progress_to_stderr).await;
+    let done = pass.as_ref().copied().unwrap_or_default();
+    outcome.tagging = Some(report::TaggingReport {
+        model: config.llm.model.clone(),
+        usage: llm::Reviewer::usage(&tagger),
+        tagged: done.tagged,
+        failed: done.failed,
+    });
+    pass.context("tagging the pages imported without tags failed")?;
+    Ok(())
+}
+
+/// A declined or undone retag is proposed again at the end of an import only
+/// once the archive has grown this much since; `revise-tags` always runs it.
+const RETAG_AGAIN_GROWTH: f64 = 1.5;
+
+/// A retag that would leave more than this share of the pages without topic
+/// tags isn't proposed: in an archive with few pages per topic, most tags
+/// have fewer than `min_support` pages and would be dropped. A real archive
+/// has many pages on topics of their own, which rightly stay untagged: on a
+/// test set with a quarter of such pages, a good retag left 23-27% untagged.
+const RETAG_MAX_UNTAGGED: f64 = 0.5;
+
+/// Whether a page's new tags differ from its old ones (`None`: it had none).
+/// Their order counts: the first is the broadest, the page's main topic.
+fn tags_change(new: &[(String, String)], old: Option<&Vec<String>>) -> bool {
+    let old = old.into_iter().flatten().map(String::as_str);
+    !new.iter().map(|(name, _)| name.as_str()).eq(old)
+}
+
+/// Builds the vocabulary from the whole archive, shows it, and asks whether
+/// to retag the pages from it.
+#[allow(clippy::too_many_arguments)]
+async fn vocabulary_review(
+    db: &mut Db,
+    config: &Config,
+    reviewer: &llm::OpenAiCompatible,
+    embedder: &embed::OpenAiEmbedder,
+    yes: bool,
+    on_demand: bool,
+    say: &dyn Fn(&str),
+    outcome: &mut report::ReviewReport,
+) {
+    let done = match db.status_counts() {
+        Ok(counts) => counts.done,
+        Err(err) => {
+            outcome.error = Some(format!("{err:#}"));
+            return;
+        }
+    };
+    // Pages in the archive when a retag was last declined or undone.
+    let declined_at = match db.tag_decision_keys("retag:") {
+        Ok(keys) => keys
+            .iter()
+            .filter_map(|k| k.strip_prefix("retag:")?.parse::<usize>().ok())
+            .max(),
+        Err(err) => {
+            outcome.error = Some(format!("{err:#}"));
+            return;
+        }
+    };
+    if let Some(n) = declined_at
+        && !on_demand
+        && (done as f64) < n as f64 * RETAG_AGAIN_GROWTH
+    {
+        say(&format!(
+            "The retag declined or skipped at {n} pages is proposed again at {} pages; `tabkeeper revise-tags` runs it now.",
+            (n as f64 * RETAG_AGAIN_GROWTH).ceil()
+        ));
+        return;
+    }
+    let trial = match vocab::Trial::from_env() {
+        Ok(trial) => trial,
+        Err(err) => {
+            outcome.error = Some(format!("{err:#}"));
+            return;
+        }
+    };
+    let r = &config.reconcile;
+    let settings = vocab::Settings {
+        cluster_similarity: r.cluster_similarity,
+        min_support: r.min_support,
+        candidates: r.candidates,
+        max_tags: config.tags.max_per_page,
+        concurrency: config.run.concurrency,
+        umbrellas: r.umbrellas,
+        umbrella_similarity: r.umbrella_similarity,
+        trial,
+    };
+    let retag = match vocab::retag(db, reviewer, embedder, &settings, say).await {
+        Ok(retag) => retag,
+        Err(err) => {
+            outcome.error = Some(format!("{err:#}"));
+            return;
+        }
+    };
+    let before = &retag.before;
+    // Only pages whose tags change.
+    let changed: Vec<db::PageTags> = retag
+        .assignments
+        .iter()
+        .filter(|(page, tags)| tags_change(tags, before.get(page)))
+        .map(|(page, tags)| db::PageTags {
+            page: *page,
+            tags: tags.clone(),
+        })
+        .collect();
+    if !usable_or_fail(
+        outcome,
+        &retag.failed_requests,
+        retag.vocabulary.is_empty(),
+        false,
+        say,
+    ) || changed.is_empty()
+    {
+        return;
+    }
+    outcome.vocabulary_size = retag.vocabulary.len();
+    let in_use: std::collections::HashSet<&str> = before.values().flatten().map(String::as_str).collect();
+    say(&format!(
+        "\nThe vocabulary built from all {} pages:",
+        before.len()
+    ));
+    for t in &retag.vocabulary {
+        say(&format!("  {:>4}  {:<28} {}", t.pages, t.name, t.description));
+    }
+    for (umbrella, parts) in &retag.umbrellas {
+        say(&format!(
+            "  ({umbrella}: put first on the pages of {})",
+            parts.join(", ")
+        ));
+    }
+    for (word, groups) in &retag.checked {
+        let verdict = match retag.ambiguous.iter().find(|(w, _)| w == word) {
+            Some((_, names)) if names.len() > 1 => format!("several meanings: {}", names.join(", ")),
+            // No other meaning had a tag of its own.
+            Some(_) => format!("several meanings; pages of the others were tagged again without {word}"),
+            None => "one meaning".into(),
+        };
+        say(&format!(
+            "  ({word}: {verdict}; groups starting with {})",
+            groups.join(" | ")
+        ));
+    }
+    if retag.untagged > 0 {
+        say(&format!(
+            "  {} pages fit none of these tags and will have no topic tags.",
+            retag.untagged
+        ));
+    }
+    if retag.untagged as f64 > before.len() as f64 * RETAG_MAX_UNTAGGED {
+        let why = format!(
+            "it would leave {} of {} pages without topic tags, too few pages share a topic yet",
+            retag.untagged,
+            before.len()
+        );
+        // Run by hand in a terminal, the retag is shown with a warning and
+        // you decide. It isn't applied unseen: with --yes, without a
+        // terminal, or at the end of an import.
+        if on_demand && !yes && std::io::stdin().is_terminal() {
+            say(&format!("Warning: {why}."));
+        } else {
+            say(&if on_demand {
+                format!(
+                    "The retag isn't applied: {why}. Run `tabkeeper revise-tags` in a terminal, without --yes, \
+                     to see it and decide."
+                )
+            } else {
+                format!(
+                    "The retag isn't proposed: {why}. It is proposed again at {} pages; `tabkeeper revise-tags` \
+                     shows it now.",
+                    (done as f64 * RETAG_AGAIN_GROWTH).ceil()
+                )
+            });
+            // Counts as declined, so the growth rule applies.
+            if let Err(err) = db.set_tag_decision(&format!("retag:{done}"), "too_few_pages", "llm") {
+                say(&format!("Warning: couldn't remember the skipped retag: {err:#}"));
+            }
+            return;
+        }
+    }
+    let proposal = reconcile::Proposed {
+        description: format!(
+            "retag  {} of {} pages from these {} tags (now {} tags in use)",
+            changed.len(),
+            before.len(),
+            retag.vocabulary.len(),
+            in_use.len()
+        ),
+        change: db::TagChange::Retag {
+            pages: changed,
+            descriptions: retag
+                .vocabulary
+                .iter()
+                .map(|t| (t.name.clone(), t.description.clone()))
+                .collect(),
+        },
+        decision_keys: vec![format!("retag:{done}")],
+    };
+    let revisions = outcome.revisions.len();
+    decide_and_apply(
+        db,
+        &[proposal],
+        "Retagging from the vocabulary:",
+        yes,
+        say,
+        outcome,
+        false,
+    );
+    // An applied retag replaces any declined one.
+    if outcome.revisions.len() > revisions
+        && let Err(err) = db.forget_tag_decisions("retag:")
+    {
+        say(&format!("Warning: couldn't forget a declined retag: {err:#}"));
+    }
 }
 
 /// Records failed review requests. When they leave nothing to propose, the
@@ -638,7 +1011,7 @@ fn decide_and_apply(
     if apply.is_empty() {
         return;
     }
-    match db.apply_reviewed_changes(&apply, &keys) {
+    match db.apply_reviewed_changes(&apply, &keys, outcome.review) {
         Ok(applied) => {
             outcome.revisions.extend(applied.revision);
             let failed: HashSet<usize> = applied.failed.iter().map(|(i, _)| *i).collect();
@@ -735,7 +1108,20 @@ fn finish(db: &Db, out: &Path, config: &Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_choice;
+    use super::{parse_choice, tags_change};
+
+    #[test]
+    fn reordered_tags_are_a_change() {
+        let new = |names: &[&str]| -> Vec<(String, String)> {
+            names.iter().map(|n| (n.to_string(), String::new())).collect()
+        };
+        let old = vec!["violin".to_string(), "music".to_string()];
+        assert!(!tags_change(&new(&["violin", "music"]), Some(&old)));
+        assert!(tags_change(&new(&["music", "violin"]), Some(&old)));
+        assert!(tags_change(&new(&["violin"]), Some(&old)));
+        assert!(tags_change(&new(&["music"]), None));
+        assert!(!tags_change(&new(&[]), None));
+    }
 
     #[test]
     fn approval_answers() {
