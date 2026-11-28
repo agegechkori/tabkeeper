@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tabkeeper settings</title>
+    <meta name="manifest.open_in_tab" content="false" />
+  </head>
+  <body class="options">
+    <form id="form">
+      <label>
+        Server address
+        <input id="server" type="url" required spellcheck="false" autocomplete="off" />
+        <small>Where <code>tabkeeper serve</code> listens. It prints this when it starts.</small>
+      </label>
+      <label>
+        Token
+        <input id="token" type="password" required spellcheck="false" autocomplete="off" />
+        <small>The token <code>tabkeeper serve</code> prints. It's also in <code>server-token</code> in your archive folder.</small>
+      </label>
+      <div class="actions">
+        <button type="submit">Save</button>
+        <button id="test" type="button" class="secondary">Test connection</button>
+      </div>
+      <p id="result" class="job" role="status"></p>
+    </form>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
