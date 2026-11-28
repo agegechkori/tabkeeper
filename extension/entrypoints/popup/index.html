@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tabkeeper</title>
+  </head>
+  <body class="popup">
+    <header>
+      <h1>Tabkeeper</h1>
+      <p id="status" class="status" role="status">Connecting…</p>
+    </header>
+    <main>
+      <p class="label">Send to your archive</p>
+      <div id="scopes" class="scopes"></div>
+      <p id="job" class="job" aria-live="polite"></p>
+    </main>
+    <footer>
+      <button id="settings" class="link" type="button">Settings</button>
+    </footer>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

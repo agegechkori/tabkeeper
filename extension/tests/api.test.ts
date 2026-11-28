@@ -1,0 +1,56 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getStatus, postPages, ServerError } from '@/utils/api';
+
+const settings = { server: 'http://127.0.0.1:7343', token: 'secret' };
+
+function answer(status: number, body: unknown) {
+  return vi.fn(async (_url: URL, _init?: RequestInit) =>
+    new Response(typeof body === 'string' ? body : JSON.stringify(body), { status }),
+  );
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('the server API', () => {
+  it('sends the token and the pages', async () => {
+    const fetch = answer(200, { added: 1 });
+    vi.stubGlobal('fetch', fetch);
+    const received = await postPages(settings, [{ url: 'https://a.example/', html: '<p>A</p>' }]);
+    expect(received.added).toBe(1);
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(String(url)).toBe('http://127.0.0.1:7343/api/pages');
+    expect(init?.method).toBe('POST');
+    expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer secret');
+    expect(JSON.parse(String(init?.body))).toEqual({ pages: [{ url: 'https://a.example/', html: '<p>A</p>' }] });
+  });
+
+  it('reads the status', async () => {
+    vi.stubGlobal('fetch', answer(200, { version: '0.1.0', done: 3, pending: 1 }));
+    expect((await getStatus(settings)).done).toBe(3);
+  });
+
+  it('explains each way it can fail', async () => {
+    const cases: [ReturnType<typeof vi.fn>, RegExp][] = [
+      [vi.fn(async () => { throw new TypeError('Failed to fetch'); }), /Can't reach tabkeeper at http:\/\/127\.0\.0\.1:7343/],
+      [answer(401, 'wrong or missing token'), /refused the token/],
+      [answer(403, 'requests must be addressed to 127.0.0.1'), /127\.0\.0\.1 or localhost/],
+      [answer(500, 'database is locked'), /answered 500: database is locked/],
+    ];
+    for (const [fetch, message] of cases) {
+      vi.stubGlobal('fetch', fetch);
+      const error = await getStatus(settings).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(ServerError);
+      expect((error as Error).message).toMatch(message);
+    }
+  });
+
+  it("doesn't call the server without a token or with a bad address", async () => {
+    const fetch = answer(200, {});
+    vi.stubGlobal('fetch', fetch);
+    await expect(getStatus({ ...settings, token: '' })).rejects.toThrow(/No token yet/);
+    await expect(getStatus({ ...settings, server: 'not an address' })).rejects.toThrow(/isn't a server address/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

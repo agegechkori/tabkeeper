@@ -42,7 +42,7 @@ SQLite is the source of truth. The Markdown files are always regenerated from it
 - **Chromium family:** parses the SNSS files in `Sessions/`.
 - **Safari, and Chromium browsers on macOS:** AppleScript/JXA via `osascript`.
 - **Import:** `import <urls.txt | bookmarks.html>`.
-- **Optional, later:** a companion WebExtension that talks to the CLI over native messaging, for pages behind a login.
+- **Browser extension (built):** `extension/`, made with WXT in TypeScript for Chromium browsers, Firefox and Safari. It sends tabs, with each page's HTML as the browser has it (so pages behind a login work), to `tabkeeper serve`, a server on 127.0.0.1 that needs a token, and the pages go through the same pipeline as an import. A local HTTP server rather than native messaging, which needs a host manifest installed for each browser separately.
 
 With thousands of tabs, most are discarded or unloaded by the browser, so page content is fetched over HTTP.
 
