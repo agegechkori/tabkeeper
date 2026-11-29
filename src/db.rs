@@ -49,9 +49,14 @@ const REVISION_REVIEW_COLUMN: &str = "ALTER TABLE revisions ADD COLUMN review IN
 /// gives the same tags.
 const REVIEW_TOPICS_COLUMN: &str = "ALTER TABLE pages ADD COLUMN review_topics TEXT;";
 
-/// Added in version 11: the page was summarized without tags (`tags.at_import
-/// = false`) and waits for the next tag review, which tags it from its title
-/// and summary before anything else.
+/// Added in version 11. On an archived page (status 'done'): the page was
+/// summarized without tags (`tags.at_import = false`, or the browser
+/// extension asked) and waits for the next tag review, which tags it from its
+/// title and summary before anything else. On a page still waiting (status
+/// 'pending'): it's to be summarized without tags, as the browser extension
+/// asked (`set_tags_later`). On a failed or unreachable page: the same, kept
+/// for when the page is tried again. Count pages waiting for tags with status
+/// 'done'.
 const TAGS_PENDING_COLUMN: &str = "ALTER TABLE pages ADD COLUMN tags_pending INTEGER NOT NULL DEFAULT 0;";
 
 /// Added in version 5: the page's own title, as in the browser tab or its
@@ -374,6 +379,52 @@ impl Db {
         )?)
     }
 
+    /// Whether a waiting page is archived with its tags (false) or with a
+    /// title and summary only, its tags coming later from them (true). Only a
+    /// page still waiting changes: an archived one keeps what it got.
+    pub fn set_tags_later(&self, url: &str, later: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pages SET tags_pending = ?2 WHERE url = ?1 AND status = 'pending'",
+            params![url, later],
+        )?;
+        Ok(())
+    }
+
+    /// Runs `f` in one write transaction on this connection, begun at once
+    /// (IMMEDIATE, so a write later in it can't fail on a stale read):
+    /// other connections see all of its writes, or none if it fails.
+    pub fn in_transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let out = f()?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// The URLs of the pages that may still read the copy the browser sent:
+    /// those waiting, failed or unreachable, as trying them again reads it.
+    pub fn urls_that_may_read_a_copy(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT url FROM pages WHERE status IN ('pending', 'failed', 'unreachable')")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether a waiting page is to be summarized without tags
+    /// (`set_tags_later`), as the database says now: a request can change it
+    /// while a run works through the waiting pages.
+    pub fn tags_later(&self, page_id: i64) -> Result<bool> {
+        let later: Option<bool> = self
+            .conn
+            .query_row(
+                "SELECT tags_pending FROM pages WHERE id = ?1 AND status = 'pending'",
+                [page_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(later.unwrap_or(false))
+    }
+
     pub fn pending_pages(&self) -> Result<Vec<PendingPage>> {
         let mut stmt = self
             .conn
@@ -417,6 +468,8 @@ impl Db {
 
     /// Saves a stub for a page that couldn't be reached: a title and a
     /// one-line summary saying why, tagged `status/unreachable`.
+    /// The stub keeps the page's tags choice (`set_tags_later`) for when it's
+    /// tried again.
     pub fn save_unreachable(
         &mut self,
         page_id: i64,
@@ -424,39 +477,47 @@ impl Db {
         kind: &str,
         error: &str,
     ) -> Result<()> {
-        self.save(page_id, "unreachable", Some((kind, error)), stub, false)
+        self.save(page_id, "unreachable", Some((kind, error)), stub, None)
     }
 
     /// Saves a stub note for a page that loaded but couldn't be summarized,
-    /// e.g. a PDF, tagged `status/failed`.
+    /// e.g. a PDF, tagged `status/failed`. The stub keeps the page's tags
+    /// choice for when it's tried again.
     pub fn save_failed(&mut self, page_id: i64, stub: &PageResult, kind: &str, error: &str) -> Result<()> {
-        self.save(page_id, "failed", Some((kind, error)), stub, false)
+        self.save(page_id, "failed", Some((kind, error)), stub, None)
     }
 
     pub fn save_result(&mut self, page_id: i64, result: &PageResult) -> Result<()> {
-        self.save(page_id, "done", None, result, false)
+        self.save(page_id, "done", None, result, Some(false))
     }
 
     /// Saves a page summarized without tags, by an import that leaves the
     /// tags for later: it waits, untagged, for the next tag review to tag it
     /// from its title and summary.
     pub fn save_untagged_result(&mut self, page_id: i64, result: &PageResult) -> Result<()> {
-        self.save(page_id, "done", None, &PageResult { tags: &[], ..*result }, true)
+        self.save(
+            page_id,
+            "done",
+            None,
+            &PageResult { tags: &[], ..*result },
+            Some(true),
+        )
     }
 
+    /// `tags_pending`: None keeps the page's value.
     fn save(
         &mut self,
         page_id: i64,
         status: &str,
         error: Option<(&str, &str)>,
         result: &PageResult,
-        tags_pending: bool,
+        tags_pending: Option<bool>,
     ) -> Result<()> {
         let (kind, message) = error.unzip();
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE pages SET status = ?2, error_kind = ?3, error = ?4, title = ?5, summary = ?6, lang = ?7,
-                              processed_at = ?8, page_title = ?9, tags_pending = ?10
+                              processed_at = ?8, page_title = ?9, tags_pending = COALESCE(?10, tags_pending)
              WHERE id = ?1",
             params![
                 page_id,

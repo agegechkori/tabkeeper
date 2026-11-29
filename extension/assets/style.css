@@ -105,6 +105,35 @@ button:disabled {
   color: var(--muted);
 }
 
+label.option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 10px 0 0;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+label.option input {
+  margin: 2px 0 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+
+label.option small {
+  display: block;
+  font-size: 12px;
+}
+
+label.option code {
+  white-space: nowrap;
+}
+
+label.option:has(input:disabled) {
+  cursor: default;
+  color: var(--muted);
+}
+
 .job {
   min-height: 1.45em;
   margin: 10px 0 0;

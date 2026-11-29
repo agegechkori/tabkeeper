@@ -23,7 +23,23 @@ describe('the server API', () => {
     expect(String(url)).toBe('http://127.0.0.1:7343/api/pages');
     expect(init?.method).toBe('POST');
     expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer secret');
-    expect(JSON.parse(String(init?.body))).toEqual({ pages: [{ url: 'https://a.example/', html: '<p>A</p>' }] });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      pages: [{ url: 'https://a.example/', html: '<p>A</p>' }],
+      tags_later: false,
+    });
+  });
+
+  it('can ask for summaries only, the tags coming later', async () => {
+    const fetch = answer(200, { added: 1, tags_later: true });
+    vi.stubGlobal('fetch', fetch);
+    const received = await postPages(settings, [{ url: 'https://a.example/' }], true);
+    expect(JSON.parse(String(fetch.mock.calls[0]![1]?.body)).tags_later).toBe(true);
+    expect(received.tags_later).toBe(true);
+  });
+
+  it("takes an older tabkeeper's silence to mean it tagged the pages", async () => {
+    vi.stubGlobal('fetch', answer(200, { added: 1 }));
+    expect((await postPages(settings, [{ url: 'https://a.example/' }], true)).tags_later).toBe(false);
   });
 
   it('reads the status', async () => {

@@ -25,7 +25,7 @@ export default defineBackground(() => {
       }
       running = true;
       sendResponse({ started: true });
-      void send(message.tabIds).finally(() => {
+      void send(message.tabIds, message.tagsLater).finally(() => {
         running = false;
       });
     });
@@ -34,7 +34,7 @@ export default defineBackground(() => {
   });
 });
 
-async function send(tabIds: number[]): Promise<void> {
+async function send(tabIds: number[], tagsLater: boolean): Promise<void> {
   try {
     const settings = await loadSettings();
     const found = await Promise.all(tabIds.map((id) => browser.tabs.get(id).catch(() => undefined)));
@@ -44,7 +44,7 @@ async function send(tabIds: number[]): Promise<void> {
     );
     const received = await sendPages(
       pages,
-      (batch) => postPages(settings, batch),
+      (batch) => postPages(settings, batch, tagsLater),
       (sent, total) => jobItem.setValue({ state: 'sending', sent, total }),
     );
     await jobItem.setValue({ state: 'done', message: describe(received, notWeb, pages.length), at: Date.now() });

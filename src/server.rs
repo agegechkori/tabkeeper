@@ -9,6 +9,12 @@
 //! reads the browser's copy of a page instead of fetching it. Pages sent
 //! without HTML are fetched. The tag review is left to `tabkeeper revise-tags`.
 //!
+//! A request can also ask for summaries only (`tags_later`): its pages get a
+//! title and summary, and `tabkeeper revise-tags` tags them from those before
+//! it reviews the tags, as after `import --tags-later`. That's quicker, as the
+//! model writes less for each page. `serve --tags-later` does that for every
+//! page.
+//!
 //! The server only listens on 127.0.0.1, and every request needs the token
 //! kept in `<out>/server-token`, which `serve` prints. Web pages open in the
 //! browser can send requests to a local server too, but they can't know the
@@ -66,6 +72,10 @@ struct Shared {
     db: Mutex<Db>,
     captures: PathBuf,
     filter: Filter,
+    /// Pages are tagged as they're archived unless a request asks for
+    /// summaries only; false after `serve --tags-later` or with
+    /// `tags.at_import = false`.
+    tags_at_import: bool,
     /// Wakes the worker when pages arrive.
     arrived: Notify,
     worker: Mutex<WorkerStatus>,
@@ -85,6 +95,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Deserialize)]
 struct PagesRequest {
     pages: Vec<SentPage>,
+    /// Summaries only: the pages' tags come later, from `tabkeeper
+    /// revise-tags`. The latest request decides for a page still waiting,
+    /// except one whose summary is being written at that moment: it keeps
+    /// the choice it was started with. Left out or null: a new page gets its
+    /// tags now, and a page already waiting keeps its choice.
+    #[serde(default)]
+    tags_later: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +132,11 @@ struct Received {
     filtered: usize,
     not_web: usize,
     invalid: Vec<String>,
+    /// The waiting pages get summaries only, their tags coming later: the
+    /// request asked for that, or the server does it for every page. Only
+    /// the request's own choice counts here: a request without one leaves
+    /// pages already waiting with theirs, which this doesn't show.
+    tags_later: bool,
 }
 
 #[derive(Serialize)]
@@ -124,6 +146,11 @@ struct Status {
     done: usize,
     failed: usize,
     unreachable: usize,
+    /// Archived pages waiting for `tabkeeper revise-tags` to tag them.
+    waiting_for_tags: usize,
+    /// Pages are tagged as they're archived unless a request asks for
+    /// summaries only. False: the server leaves every page's tags for later.
+    tags_at_import: bool,
     /// Pages are being processed.
     working: bool,
     error: Option<String>,
@@ -141,6 +168,7 @@ pub async fn serve(out: &Path, config: Config, options: ServeOptions) -> Result<
         db: Mutex::new(Db::open(&db_path)?),
         captures: out.join(CAPTURES_DIR),
         filter,
+        tags_at_import: config.tags.at_import,
         arrived: Notify::new(),
         worker: Mutex::default(),
     });
@@ -156,6 +184,15 @@ pub async fn serve(out: &Path, config: Config, options: ServeOptions) -> Result<
         config.llm.model,
         config.llm.base_url
     );
+    if config.tags.at_import {
+        println!(
+            "Pages get tags as they're archived, unless the extension asks for summaries only; `tabkeeper revise-tags` then tags them."
+        );
+    } else {
+        println!(
+            "Pages get summaries only (--tags-later, or tags.at_import = false in the config); `tabkeeper revise-tags` tags them."
+        );
+    }
     println!(
         "The tags aren't reviewed here: run `tabkeeper revise-tags` for that. Ctrl-C stops the server; pages still waiting are processed when it starts again."
     );
@@ -243,8 +280,13 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 
 async fn status(State(shared): State<Arc<Shared>>) -> Response {
     let db = Arc::clone(&shared);
-    match tokio::task::spawn_blocking(move || lock(&db.db).status_counts()).await {
-        Ok(Ok(counts)) => {
+    let counted = tokio::task::spawn_blocking(move || {
+        let db = lock(&db.db);
+        anyhow::Ok((db.status_counts()?, db.count_waiting_for_tags()?))
+    })
+    .await;
+    match counted {
+        Ok(Ok((counts, waiting_for_tags))) => {
             let worker = lock(&shared.worker).clone();
             Json(Status {
                 version: env!("CARGO_PKG_VERSION"),
@@ -252,6 +294,8 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
                 done: counts.done,
                 failed: counts.failed,
                 unreachable: counts.unreachable,
+                waiting_for_tags,
+                tags_at_import: shared.tags_at_import,
                 working: worker.working,
                 error: worker.error,
             })
@@ -281,10 +325,80 @@ fn internal(err: &anyhow::Error) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")).into_response()
 }
 
-/// Adds the sent pages to the archive, keeping the browser's copy of each.
+/// What `accept` does with a page that is to wait.
+enum Waits {
+    Added { original: String, title: Option<String> },
+    Retried,
+    Already,
+}
+
+/// A sent page that is to wait, once its copy is kept.
+struct Waiting {
+    url: String,
+    waits: Waits,
+    /// The browser's copy was kept.
+    copy: bool,
+}
+
+/// Adds the sent pages to the archive, keeping the browser's copy of each,
+/// and marks the waiting ones for tags now or later as the request asks. The
+/// server's own setting (`serve --tags-later`) isn't stored with the pages:
+/// it applies when they're archived, as for any run.
+///
+/// First the copies are kept, then the pages are added in one short
+/// transaction: the worker, on its own connection, never sees a page waiting
+/// without its tags choice, and doesn't wait on files being written. If the
+/// request fails, no page is added; a copy already kept stays until a run
+/// forgets it. Runs under the HTTP side's lock, which the worker takes to
+/// forget copies, so it never forgets one whose page isn't added yet.
 fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
     let db = lock(&shared.db);
-    let mut received = Received::default();
+    let tags_later = request.tags_later;
+    let (received, waiting) = keep_copies(shared, &db, request)?;
+    // A request with nothing to write doesn't take the write lock, as
+    // before pages could leave their tags for later: no page waits, or only
+    // pages already waiting are sent again, without a copy or a choice.
+    let writes = !waiting.is_empty()
+        && (tags_later.is_some()
+            || waiting
+                .iter()
+                .any(|w| w.copy || matches!(w.waits, Waits::Added { .. })));
+    if !writes {
+        return Ok(received);
+    }
+    db.in_transaction(|| {
+        for Waiting { url, waits, copy } in &waiting {
+            match waits {
+                Waits::Added { original, title } => {
+                    db.add_page(url, original, title.as_deref(), "browser")?;
+                }
+                // A page sent with the browser's copy is tried again if it
+                // failed meanwhile, after its status was read: retry_page
+                // only changes failed and unreachable pages.
+                Waits::Retried | Waits::Already if *copy => {
+                    db.retry_page(url)?;
+                }
+                Waits::Retried | Waits::Already => {}
+            }
+            // Left out, a page already waiting keeps its choice.
+            if let Some(later) = tags_later {
+                db.set_tags_later(url, later)?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(received)
+}
+
+/// Sorts the sent pages and keeps the browser's copy of each one that is to
+/// wait. Changes nothing in the database. Each waiting page comes with
+/// whether its copy was kept.
+fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Received, Vec<Waiting>)> {
+    let mut received = Received {
+        tags_later: request.tags_later.unwrap_or(false) || !shared.tags_at_import,
+        ..Received::default()
+    };
+    let mut waiting = Vec::new();
     let mut seen = HashSet::new();
     for page in request.pages {
         let url = match normalize(&page.url) {
@@ -315,6 +429,7 @@ fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
         }
         // Kept before the page waits, so the worker never fetches a page the
         // browser sent.
+        let copy_kept = page.html.is_some();
         if let Some(mut html) = page.html {
             fetch::cut_html(&mut html);
             let copy = FetchedPage {
@@ -324,20 +439,31 @@ fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
             fetch::write_saved(&shared.captures, &url, &copy)
                 .with_context(|| format!("keeping the page in {}", shared.captures.display()))?;
         }
-        let title = page.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
-        match status {
+        let waits = match status {
             None => {
-                db.add_page(&url, &page.url, title, "browser")?;
                 received.added += 1;
+                let title = page.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+                Waits::Added {
+                    original: page.url,
+                    title: title.map(str::to_string),
+                }
             }
             Some(_) if retry => {
-                db.retry_page(&url)?;
                 received.retried += 1;
+                Waits::Retried
             }
-            Some(_) => received.waiting += 1,
-        }
+            Some(_) => {
+                received.waiting += 1;
+                Waits::Already
+            }
+        };
+        waiting.push(Waiting {
+            url,
+            waits,
+            copy: copy_kept,
+        });
     }
-    Ok(received)
+    Ok((received, waiting))
 }
 
 async fn start_worker(shared: &Shared, out: &Path, config: &Config, lang: &LangMode) -> Result<()> {
@@ -367,28 +493,23 @@ async fn work<F: Fetcher, L: Llm>(
 ) {
     loop {
         lock(&shared.worker).working = true;
-        let error = match run_once(
-            db,
-            fetcher,
-            llm,
-            config,
-            lang,
-            &shared.filter,
-            out,
-            &shared.captures,
-        )
-        .await
-        {
+        let error = match run_once(shared, db, fetcher, llm, config, lang, out).await {
             Ok(summary) => {
                 let s = &summary.stats;
                 if s.done + s.unreachable + s.failed > 0 {
                     println!(
-                        "Archived {} pages ({} unreachable, {} failed); notes in {}.",
-                        s.done,
+                        "Archived {} ({} unreachable, {} failed); notes in {}.",
+                        crate::reconcile::pages(s.done),
                         s.unreachable,
                         s.failed,
                         out.join(render::NOTES_DIR).display()
                     );
+                    match db.count_waiting_for_tags() {
+                        Ok(0) => {}
+                        Ok(1) => println!("1 page waits for tags: `tabkeeper revise-tags` tags it."),
+                        Ok(n) => println!("{n} pages wait for tags: `tabkeeper revise-tags` tags them."),
+                        Err(err) => eprintln!("error: counting the pages waiting for tags: {err:#}"),
+                    }
                 }
                 match summary.stop {
                     Some(Stop::Error(err)) => Some(format!("{err:#}")),
@@ -418,22 +539,20 @@ async fn work<F: Fetcher, L: Llm>(
 
 /// Processes the waiting pages as `import` does, renders the notes, and
 /// forgets the browser's copies of the pages that are done.
-#[allow(clippy::too_many_arguments)]
 async fn run_once<F: Fetcher, L: Llm>(
+    shared: &Shared,
     db: &mut Db,
     fetcher: &F,
     llm: &L,
     config: &Config,
     lang: &LangMode,
-    filter: &Filter,
     out: &Path,
-    captures: &Path,
 ) -> Result<pipeline::RunSummary> {
     let started = SystemTime::now();
     let options = pipeline::RunOptions {
         config,
         lang,
-        filter,
+        filter: &shared.filter,
         limit: None,
         budget: pipeline::Budget::default(),
         progress_to_stderr: true,
@@ -443,39 +562,55 @@ async fn run_once<F: Fetcher, L: Llm>(
     if s.done + s.unreachable + s.failed > 0 {
         render::render_all(db, out, config.notes.title, config.tags.style)?;
     }
-    forget_captures(db, captures, started)?;
+    // Under the HTTP side's lock, which `accept` holds from keeping a page's
+    // copy until the page is added, so no copy is forgotten in between. Only
+    // file names are compared, so it's quick enough for every run.
+    if let Err(err) = forget_captures(&lock(&shared.db), &shared.captures, started) {
+        eprintln!("warning: forgetting the browser's copies of archived pages: {err:#}");
+    }
     Ok(summary)
 }
 
-/// Deletes the browser's copies of pages that no longer wait, among the
-/// copies kept before `before`: one kept since may be of a page that is
-/// about to wait again.
-fn forget_captures(db: &Db, captures: &Path, before: SystemTime) -> Result<usize> {
+fn modified_before(path: &Path, before: SystemTime) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|modified| modified < before)
+}
+
+/// Deletes the browser's copies no page needs any more, among those kept
+/// before `before` (one kept since may be of a page about to wait again):
+/// those of pages that are done or not in the archive, and half-written
+/// ones. A page still waiting, failed or unreachable keeps its copy, which
+/// trying it again reads. A copy's file name comes from its page's URL, so
+/// no copy is read. A copy that can't be deleted is reported and left.
+/// `import` forgets the copies of the pages it archived this way.
+pub(crate) fn forget_captures(db: &Db, captures: &Path, before: SystemTime) -> Result<usize> {
     let Ok(entries) = std::fs::read_dir(captures) else {
         return Ok(0);
     };
+    let needed: HashSet<std::ffi::OsString> = db
+        .urls_that_may_read_a_copy()?
+        .iter()
+        .filter_map(|url| {
+            fetch::saved_path(captures, url)
+                .file_name()
+                .map(ToOwned::to_owned)
+        })
+        .collect();
     let mut forgotten = 0;
     for entry in entries.flatten() {
         let path = entry.path();
-        let kept_before = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|modified| modified < before);
-        if !kept_before {
+        let ours = matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("json" | "partial")
+        );
+        if !ours || needed.contains(&entry.file_name()) || !modified_before(&path, before) {
             continue;
         }
-        let waiting = match path.extension().and_then(|e| e.to_str()) {
-            Some("json") => match fetch::read_saved_file(&path) {
-                Some((url, _)) => db.page_status(&url)?.as_deref() == Some("pending"),
-                None => false,
-            },
-            // Left by a write that didn't finish.
-            Some("partial") => false,
-            _ => continue,
-        };
-        if !waiting {
-            std::fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))?;
-            forgotten += 1;
+        match std::fs::remove_file(&path) {
+            Ok(()) => forgotten += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => eprintln!("warning: couldn't delete {}: {err}", path.display()),
         }
     }
     Ok(forgotten)
@@ -538,6 +673,7 @@ mod tests {
             db: Mutex::new(Db::open(&dir.join("tabkeeper.db")).unwrap()),
             captures: dir.join(CAPTURES_DIR),
             filter: Filter::new(&rules, &[], &[]).unwrap(),
+            tags_at_import: true,
             arrived: Notify::new(),
             worker: Mutex::default(),
         }
@@ -551,8 +687,42 @@ mod tests {
         }
     }
 
+    /// Sends pages without a tags choice, as a script or an older extension.
     fn send(shared: &Shared, pages: Vec<SentPage>) -> Received {
-        accept(shared, PagesRequest { pages }).unwrap()
+        accept(
+            shared,
+            PagesRequest {
+                pages,
+                tags_later: None,
+            },
+        )
+        .unwrap()
+    }
+
+    /// Sends pages with tags now (false) or later (true), as the extension does.
+    fn send_choosing(shared: &Shared, pages: Vec<SentPage>, later: bool) -> Received {
+        accept(
+            shared,
+            PagesRequest {
+                pages,
+                tags_later: Some(later),
+            },
+        )
+        .unwrap()
+    }
+
+    /// Sends pages for summaries only, their tags left for later.
+    fn send_for_tags_later(shared: &Shared, pages: Vec<SentPage>) -> Received {
+        send_choosing(shared, pages, true)
+    }
+
+    /// Refuses every page, as a model server refuses a request it can't take.
+    struct Refusing;
+
+    impl Llm for Refusing {
+        async fn summarize(&self, _: &SummaryRequest<'_>) -> Result<PageSummary> {
+            Err(crate::llm::PageRejected::rejected("too long for the model".into()).into())
+        }
     }
 
     /// Records the URLs it's asked for, and finds nothing at any of them.
@@ -594,18 +764,21 @@ mod tests {
 
     /// One run of the worker, with its own connection, as the server's has.
     async fn run(shared: &Shared, dir: &Path, fetcher: &Offline) -> pipeline::Stats {
+        run_with(shared, dir, fetcher).await
+    }
+
+    async fn run_with<F: Fetcher>(shared: &Shared, dir: &Path, fetcher: F) -> pipeline::Stats {
         let mut db = Db::open(&dir.join("tabkeeper.db")).unwrap();
         let fetcher = CapturedFetcher::new(fetcher, shared.captures.clone());
         let config = Config::default();
         run_once(
+            shared,
             &mut db,
             &fetcher,
             &Reader,
             &config,
             &LangMode::English,
-            &shared.filter,
             dir,
-            &shared.captures,
         )
         .await
         .unwrap()
@@ -771,6 +944,298 @@ mod tests {
         );
     }
 
+    fn note_for(dir: &Path, url: &str) -> String {
+        std::fs::read_dir(dir.join(render::NOTES_DIR))
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .find(|n| n.contains(url))
+            .expect("a note for the page")
+    }
+
+    #[tokio::test]
+    async fn pages_sent_for_summaries_only_wait_for_their_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path(), 7343);
+        let article = format!(
+            "<html><head><title>Sourdough</title></head><body><article><p>{}</p></article></body></html>",
+            "Sourdough bread rises with wild yeast. It needs a starter, flour and time. ".repeat(10)
+        );
+        let article = Some(article.as_str());
+        assert!(!send(&shared, vec![page("https://now.example/", article)]).tags_later);
+        let later = send_for_tags_later(
+            &shared,
+            vec![
+                page("https://later.example/", article),
+                page("https://changed.example/", article),
+            ],
+        );
+        assert_eq!((later.added, later.tags_later), (2, true));
+        // The latest request decides for a page still waiting.
+        let again = send_choosing(&shared, vec![page("https://changed.example/", article)], false);
+        assert_eq!((again.waiting, again.tags_later), (1, false));
+
+        let stats = run(&shared, dir.path(), &Offline::default()).await;
+        assert_eq!(stats.done, 3);
+        let waiting: Vec<String> = lock(&shared.db)
+            .pages_waiting_for_tags()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.url)
+            .collect();
+        assert_eq!(waiting, ["https://later.example/"]);
+        let later_note = note_for(dir.path(), "https://later.example/");
+        assert!(
+            later_note.contains("A page that begins:") && !later_note.contains("reading"),
+            "a summary and no tags: {later_note}"
+        );
+        for url in ["https://now.example/", "https://changed.example/"] {
+            let note = note_for(dir.path(), url);
+            assert!(note.contains("reading"), "tagged: {note}");
+        }
+    }
+
+    fn sourdough() -> String {
+        format!(
+            "<html><head><title>Sourdough</title></head><body><article><p>{}</p></article></body></html>",
+            "Sourdough bread rises with wild yeast. It needs a starter, flour and time. ".repeat(10)
+        )
+    }
+
+    #[tokio::test]
+    async fn a_page_that_fails_keeps_its_tags_choice_for_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path(), 7343);
+        send_for_tags_later(&shared, vec![page("https://down.example/", None)]);
+        let stats = run(&shared, dir.path(), &Offline::default()).await;
+        assert_eq!(stats.unreachable, 1);
+        let db = lock(&shared.db);
+        assert_eq!(db.retry_failed().unwrap(), 1);
+        let id = db.pending_pages().unwrap()[0].id;
+        assert!(
+            db.tags_later(id).unwrap(),
+            "tried again, it still gets a summary only"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_keeps_the_browsers_copy_for_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path(), 7343);
+        send(&shared, vec![page("https://login.example/", Some(&sourdough()))]);
+        let mut db = Db::open(&dir.path().join("tabkeeper.db")).unwrap();
+        let offline = Offline::default();
+        let fetcher = CapturedFetcher::new(&offline, shared.captures.clone());
+        let stats = run_once(
+            &shared,
+            &mut db,
+            &fetcher,
+            &Refusing,
+            &Config::default(),
+            &LangMode::English,
+            dir.path(),
+        )
+        .await
+        .unwrap()
+        .stats;
+        assert_eq!(stats.failed, 1);
+        assert_eq!(captures(&shared), 1, "kept for a retry");
+        // Tried again, the page is read from the copy, and then the copy goes.
+        assert_eq!(lock(&shared.db).retry_failed().unwrap(), 1);
+        let stats = run(&shared, dir.path(), &offline).await;
+        assert_eq!(stats.done, 1);
+        assert!(offline.0.borrow().is_empty(), "nothing was fetched");
+        assert_eq!(captures(&shared), 0);
+    }
+
+    #[test]
+    fn a_request_without_a_choice_leaves_a_waiting_pages_choice_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path(), 7343);
+        send_for_tags_later(&shared, vec![page("https://a.example/", None)]);
+        assert_eq!(send(&shared, vec![page("https://a.example/", None)]).waiting, 1);
+        let db = lock(&shared.db);
+        let id = db.pending_pages().unwrap()[0].id;
+        assert!(db.tags_later(id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn copies_are_forgotten_by_the_pages_in_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path(), 7343);
+        send(&shared, vec![page("https://login.example/", Some(&sourdough()))]);
+        let mut db = Db::open(&dir.path().join("tabkeeper.db")).unwrap();
+        let offline = Offline::default();
+        let fetcher = CapturedFetcher::new(&offline, shared.captures.clone());
+        run_once(
+            &shared,
+            &mut db,
+            &fetcher,
+            &Refusing,
+            &Config::default(),
+            &LangMode::English,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        // A copy no page in the archive reads, as a request that failed
+        // after keeping it leaves.
+        let orphan = FetchedPage {
+            final_url: "https://gone.example/".into(),
+            html: "<p>Gone</p>".into(),
+        };
+        fetch::write_saved(&shared.captures, "https://gone.example/", &orphan).unwrap();
+        assert_eq!(captures(&shared), 2);
+        let later = SystemTime::now() + Duration::from_secs(1);
+        assert_eq!(
+            forget_captures(&lock(&shared.db), &shared.captures, later).unwrap(),
+            1
+        );
+        assert!(
+            fetch::read_saved(&shared.captures, "https://login.example/").is_some(),
+            "the failed page keeps its copy"
+        );
+    }
+
+    #[test]
+    fn re_sending_waiting_pages_without_a_copy_or_a_choice_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path(), 7343);
+        send(&shared, vec![page("https://a.example/", None)]);
+        let other = Db::open(&dir.path().join("tabkeeper.db")).unwrap();
+        let started = std::time::Instant::now();
+        let received = other
+            .in_transaction(|| Ok(send(&shared, vec![page("https://a.example/", None)])))
+            .unwrap();
+        assert_eq!(received.waiting, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "it didn't wait for the lock"
+        );
+    }
+
+    #[test]
+    fn a_request_in_which_nothing_waits_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path(), 7343);
+        // Another program holds the archive's write lock, as `revise-tags` can.
+        let other = Db::open(&dir.path().join("tabkeeper.db")).unwrap();
+        let started = std::time::Instant::now();
+        let received = other
+            .in_transaction(|| {
+                // As the extension sends, with a choice, and as a script may, without one.
+                let without = send(
+                    &shared,
+                    vec![page("https://bank.example.com/", None), page("about:blank", None)],
+                );
+                let with = send_choosing(&shared, vec![page("about:blank", None)], false);
+                Ok((without, with))
+            })
+            .unwrap();
+        assert_eq!(
+            (received.0.filtered, received.0.not_web, received.1.not_web),
+            (1, 1, 1)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "it didn't wait for the lock"
+        );
+    }
+
+    #[test]
+    fn tags_later_may_be_left_out_or_null() {
+        for body in [r#"{"pages": []}"#, r#"{"pages": [], "tags_later": null}"#] {
+            let request: PagesRequest = serde_json::from_str(body).unwrap();
+            assert_eq!(request.tags_later, None, "{body}");
+        }
+        let request: PagesRequest = serde_json::from_str(r#"{"pages": [], "tags_later": true}"#).unwrap();
+        assert_eq!(request.tags_later, Some(true));
+    }
+
+    #[test]
+    fn a_request_that_fails_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = shared(dir.path(), 7343);
+        // A file where the folder for the browser's copies should be, so
+        // keeping the second page's copy fails.
+        let blocked = dir.path().join("not-a-folder");
+        std::fs::write(&blocked, "").unwrap();
+        shared.captures = blocked;
+        let failed = accept(
+            &shared,
+            PagesRequest {
+                pages: vec![
+                    page("https://a.example/", None),
+                    page("https://b.example/", Some("<p>B</p>")),
+                ],
+                tags_later: Some(true),
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(
+            lock(&shared.db).status_counts().unwrap().pending,
+            0,
+            "the first page isn't left waiting either"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_servers_own_setting_isnt_kept_with_the_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = shared(dir.path(), 7343);
+        shared.tags_at_import = false;
+        let article = sourdough();
+        // `serve --tags-later` answers that every page waits for its tags...
+        assert!(send(&shared, vec![page("https://a.example/", Some(&article))]).tags_later);
+        // ...but a run after a restart without it tags the page: the
+        // setting of the run that archives a page applies, as for `import`.
+        let stats = run(&shared, dir.path(), &Offline::default()).await;
+        assert_eq!(stats.done, 1);
+        assert!(lock(&shared.db).pages_waiting_for_tags().unwrap().is_empty());
+    }
+
+    /// Serves an article for every URL. Before it does, the browser sends the
+    /// page again for summaries only, as a person might while the server
+    /// works through the waiting pages.
+    struct SentAgainWhileFetched<'a> {
+        shared: &'a Shared,
+        html: String,
+    }
+
+    impl Fetcher for &SentAgainWhileFetched<'_> {
+        async fn fetch(&self, url: &str) -> Result<FetchedPage, FetchError> {
+            let again = send_for_tags_later(self.shared, vec![page(url, None)]);
+            assert_eq!((again.waiting, again.tags_later), (1, true));
+            Ok(FetchedPage {
+                final_url: url.to_string(),
+                html: self.html.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_choice_sent_while_a_run_works_holds_for_pages_not_yet_summarized() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path(), 7343);
+        assert!(!send(&shared, vec![page("https://a.example/", None)]).tags_later);
+        let fetcher = SentAgainWhileFetched {
+            shared: &shared,
+            html: sourdough(),
+        };
+        let stats = run_with(&shared, dir.path(), &fetcher).await;
+        assert_eq!(stats.done, 1);
+        let waiting: Vec<String> = lock(&shared.db)
+            .pages_waiting_for_tags()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.url)
+            .collect();
+        assert_eq!(
+            waiting,
+            ["https://a.example/"],
+            "summarized without tags, as the later request asked"
+        );
+    }
+
     #[test]
     fn copies_kept_during_a_run_are_kept_for_the_next() {
         let dir = tempfile::tempdir().unwrap();
@@ -850,10 +1315,38 @@ mod tests {
             .unwrap();
         assert_eq!(status["pending"], 2);
         assert_eq!(status["working"], false);
+        assert_eq!(status["tags_at_import"], true);
+        assert_eq!(status["waiting_for_tags"], 0);
+        assert_eq!(sent["tags_later"], false);
         assert!(
             shared.arrived.notified().now_or_never().is_some(),
             "the worker was woken"
         );
+
+        let later: serde_json::Value = client
+            .post(format!("{base}/api/pages"))
+            .bearer_auth(TOKEN)
+            .json(&serde_json::json!({"pages": [{"url": "https://c.example/"}], "tags_later": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            (later["added"].as_u64(), later["tags_later"].as_bool()),
+            (Some(1), Some(true))
+        );
+        {
+            let db = lock(&shared.db);
+            let c = db
+                .pending_pages()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.url == "https://c.example/")
+                .unwrap();
+            assert!(db.tags_later(c.id).unwrap());
+        }
 
         let malformed = client
             .post(format!("{base}/api/pages"))

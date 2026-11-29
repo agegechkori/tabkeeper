@@ -12,6 +12,8 @@ export interface Settings {
 
 export const serverItem = storage.defineItem<string>('local:server', { fallback: DEFAULT_SERVER });
 export const tokenItem = storage.defineItem<string>('local:token', { fallback: '' });
+/** Send pages for summaries only, leaving their tags to `tabkeeper revise-tags`. */
+export const tagsLaterItem = storage.defineItem<boolean>('local:tagsLater', { fallback: false });
 
 export async function loadSettings(): Promise<Settings> {
   const [server, token] = await Promise.all([serverItem.getValue(), tokenItem.getValue()]);
