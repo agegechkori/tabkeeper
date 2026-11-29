@@ -88,7 +88,7 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
     if (close !== 'never' && pages.length > 0) {
       const closePinned = await closePinnedItem.getValue().catch(() => false);
       const plan = planClosing(sent, received.pages, close, closePinned);
-      const { closed, stuck } = await closeTabs(
+      const { closed, stuck, used } = await closeTabs(
         plan.now.map(({ tab }) => ({ id: tab.id!, url: tab.url! })),
         sendRef,
       );
@@ -96,8 +96,9 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
       // once its page is archived instead.
       const retry = plan.now.filter(({ tab }) => stuck.includes(tab.id!));
       const session = await currentSession();
+      const waiting = [...plan.later, ...retry];
       const later = await watch(
-        [...plan.later, ...retry].map(({ tab, key }) => ({
+        waiting.map(({ tab, key }) => ({
           tabId: tab.id!,
           url: tab.url!,
           key,
@@ -107,7 +108,15 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
         })),
       );
       closing = describeClosing(
-        { closed, later, archived: plan.archived, fetched: plan.fetched, views: plan.views },
+        {
+          closed,
+          later,
+          // Switched to: left open now, or not waiting.
+          inUse: used + waiting.length - later,
+          archived: plan.archived,
+          fetched: plan.fetched,
+          views: plan.views,
+        },
         received.pages !== undefined,
       );
     }

@@ -167,7 +167,12 @@ pub fn read_saved(dir: &Path, url: &str) -> Option<FetchedPage> {
 
 /// A kept page's URL and page.
 pub fn read_saved_file(path: &Path) -> Option<(String, FetchedPage)> {
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    saved_from_bytes(&std::fs::read(path).ok()?)
+}
+
+/// A kept page's URL and page, from its file's bytes.
+fn saved_from_bytes(bytes: &[u8]) -> Option<(String, FetchedPage)> {
+    let saved: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let url = saved["url"].as_str()?.to_string();
     let page = FetchedPage {
         final_url: saved["final_url"].as_str().unwrap_or(&url).to_string(),
@@ -232,20 +237,22 @@ pub struct CapturedFetcher<F> {
     inner: F,
     dir: PathBuf,
     /// When `recording`: each page's copy as it was when the page was read
-    /// (`copy_stamp`), from that copy or, if it had none or one that
-    /// couldn't be read, from the web. A different stamp later is a copy
-    /// sent since.
+    /// (`CopyStamp`), from that copy or, if it had none or one that couldn't
+    /// be read, from the web. A different stamp later is a copy sent since.
     read: Option<std::cell::RefCell<std::collections::HashMap<String, CopyStamp>>>,
 }
 
-/// A kept copy's file as it is: when it was written and its size, or `None`
-/// if there's none.
-pub type CopyStamp = Option<(std::time::SystemTime, u64)>;
+/// A kept copy as it is: a hash of its file's bytes, or `None` if there's
+/// none. Its content, not the file's time and size: a new copy can have the
+/// time and size of the one it replaced where file times are coarse, and the
+/// same copy kept again has a new time.
+type CopyStamp = Option<u64>;
 
-/// The stamp of the copy kept in `dir` for `url`.
-pub fn copy_stamp(dir: &Path, url: &str) -> CopyStamp {
-    let meta = std::fs::metadata(saved_path(dir, url)).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+fn stamp_of(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl<F: Fetcher> CapturedFetcher<F> {
@@ -275,19 +282,30 @@ impl<F: Fetcher> CapturedFetcher<F> {
             return false;
         };
         // A copy deleted since isn't one sent since.
-        let now = copy_stamp(&self.dir, url);
+        let now = std::fs::read(saved_path(&self.dir, url))
+            .ok()
+            .map(|bytes| stamp_of(&bytes));
         now.is_some() && now != then
     }
 
-    /// Reads the copy kept for `url`, noting its stamp, taken first: a copy
-    /// written after the read shows as one sent since.
-    fn read_copy(&self, url: &str) -> Option<FetchedPage> {
-        let stamp = self.read.as_ref().map(|_| copy_stamp(&self.dir, url));
-        let page = read_saved(&self.dir, url);
-        if let (Some(read), Some(stamp)) = (&self.read, stamp) {
-            read.borrow_mut().insert(url.to_string(), stamp);
+    /// Forgets what reads noted for `copy_changed`, such as those of the
+    /// pages a run an error stopped read but didn't save.
+    pub fn forget_reads(&self) {
+        if let Some(read) = &self.read {
+            read.borrow_mut().clear();
         }
-        page
+    }
+
+    /// Reads the copy kept for `url`, noting its stamp from the same bytes.
+    fn read_copy(&self, url: &str) -> Option<FetchedPage> {
+        let bytes = std::fs::read(saved_path(&self.dir, url)).ok();
+        if let Some(read) = &self.read {
+            read.borrow_mut()
+                .insert(url.to_string(), bytes.as_deref().map(stamp_of));
+        }
+        saved_from_bytes(&bytes?)
+            .filter(|(saved_url, _)| saved_url == url)
+            .map(|(_, page)| page)
     }
 }
 
@@ -299,8 +317,8 @@ impl<F: Fetcher> Fetcher for CapturedFetcher<F> {
         let fetched = self.inner.fetch(url).await;
         // The browser may send its copy while the page is being fetched (a
         // tab reloaded and sent again): that copy is what the person saw, so
-        // it wins over the fetch, failed or not. If none came, the stamp
-        // noted is from after the fetch, which the page's result goes with.
+        // it wins over the fetch, failed or not. If none came, what's noted
+        // is the copy as it was after the fetch: none, or one unreadable.
         if let Some(page) = self.read_copy(url) {
             return Ok(page);
         }

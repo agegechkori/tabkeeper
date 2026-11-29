@@ -237,11 +237,12 @@ group('planClosing', () => {
   });
 
   it('says what closing did', () => {
-    const none = { closed: 0, later: 0, archived: 0, fetched: 0, views: 0 };
+    const none = { closed: 0, later: 0, inUse: 0, archived: 0, fetched: 0, views: 0 };
     expect(describeClosing({ ...none, closed: 2 }, true)).toBe(' Closed 2 tabs.');
     expect(describeClosing({ ...none, closed: 1, later: 3 }, true)).toBe(' Closed 1 tab. 3 tabs close once archived.');
+    expect(describeClosing({ ...none, inUse: 1 }, true)).toBe(' 1 tab stays open: you switched to it after sending it.');
     expect(describeClosing({ ...none, archived: 2 }, true)).toBe(
-      ' 2 tabs stay open: their pages were archived before, and the archive keeps that copy.',
+      ' 2 tabs stay open: their pages were already archived, and the archive keeps that copy.',
     );
     expect(describeClosing({ ...none, fetched: 1 }, true)).toBe(
       " 1 tab stays open: the browser couldn't give its page, so tabkeeper fetches it itself.",

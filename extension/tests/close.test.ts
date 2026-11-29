@@ -5,7 +5,6 @@ import {
   checkWatched,
   closeTabs,
   currentSession,
-  FAILED_GRACE_MS,
   forgetSwitches,
   noteActivated,
   noteRemoved,
@@ -148,7 +147,7 @@ describe('closing sent tabs', () => {
       await noteActivated(c, 1);
       await noteActivated(d, 2);
     }) as never);
-    expect((await closeTabs(sent(a, b, c, d), started)).closed).toBe(2);
+    expect(await closeTabs(sent(a, b, c, d), started)).toEqual({ closed: 2, stuck: [], used: 2 });
     expect(urls()).toEqual(['https://b.example/', 'https://d.example/', 'https://keep.example/', 'https://other.example/']);
     expect(await reopenUrls()).toEqual(['https://a.example/', 'https://c.example/']);
   });
@@ -161,10 +160,23 @@ describe('closing sent tabs', () => {
     remove.mockImplementationOnce(original as never).mockImplementationOnce(async () => {
       throw new Error('Tabs cannot be edited right now (user may be dragging a tab).');
     });
-    expect(await closeTabs(sent(a!, b!, c!), send())).toEqual({ closed: 2, stuck: [b] });
+    expect(await closeTabs(sent(a!, b!, c!), send())).toEqual({ closed: 2, stuck: [b], used: 0 });
     expect(urlsOf(1)).toEqual(['https://keep.example/', 'https://b.example/']);
     await reopenClosed();
     expect(urlsOf(1)).toEqual(['https://keep.example/', 'https://a.example/', 'https://b.example/', 'https://c.example/']);
+  });
+
+  it('leaves a tab that went to another page while the tabs before it closed, with no extra new tab', async () => {
+    const a = openTab('https://a.example/');
+    const b = openTab('https://b.example/');
+    const remove = vi.mocked(browser.tabs.remove);
+    const original = remove.getMockImplementation() as (ids: number | number[]) => Promise<void>;
+    remove.mockImplementationOnce((async (ids: number | number[]) => {
+      await original(ids);
+      tabs.get(b)!.url = 'https://b.example/next';
+    }) as never);
+    expect(await closeTabs(sent(a, b), send())).toEqual({ closed: 1, stuck: [], used: 0 });
+    expect(urls()).toEqual(['https://b.example/next']);
   });
 
   it('opens a new tab before closing every tab the browser has, so it stays open', async () => {
@@ -332,15 +344,13 @@ describe('closing tabs once their pages are archived', () => {
     expect(await reopenUrls()).toEqual(['https://a.example/']);
   });
 
-  it('gives a failed page a little while, as the server may try it again', async () => {
+  it('stops waiting for a page that failed, and leaves its tab open', async () => {
     openTab('https://keep.example/');
     const now = Date.now();
     const a = openTab('https://a.example/');
     await watch([await entry(a, 'a', now)]);
     states({ a: 'failed' });
     await checkWatched(now);
-    expect((await watchedItem.getValue()).map((w) => w.failedAt)).toEqual([now]);
-    await checkWatched(now + FAILED_GRACE_MS + 1);
     expect(await watchedItem.getValue()).toEqual([]);
     expect(urls()).toContain('https://a.example/');
   });
@@ -381,24 +391,6 @@ describe('closing tabs once their pages are archived', () => {
     states({ a: 'archived' });
     await checkWatched(now);
     expect(urls()).not.toContain('https://a.example/');
-  });
-
-  it('keeps waiting for a failed page while the server works, as it may try it again', async () => {
-    openTab('https://keep.example/');
-    const now = Date.now();
-    const a = openTab('https://a.example/');
-    await watch([await entry(a, 'a', now)]);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: URL) =>
-        String(url).endsWith('/api/status')
-          ? new Response(JSON.stringify({ version: '0', pending: 1, done: 0, failed: 1, unreachable: 0, working: true, error: null }))
-          : new Response(JSON.stringify({ pages: [{ key: 'https://a.example/', state: 'failed' }] })),
-      ),
-    );
-    await checkWatched(now + FAILED_GRACE_MS * 10);
-    const left = await watchedItem.getValue();
-    expect(left.map((w) => [w.tabId, w.failedAt])).toEqual([[a, undefined]]);
   });
 
   it('keeps open a tab switched to while the check waited for the server, or one playing sound', async () => {

@@ -24,7 +24,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -463,7 +463,9 @@ struct Waiting {
 /// without its tags choice, and doesn't wait on files being written. If the
 /// request fails, no page is added; a copy already kept stays until a run
 /// forgets it. Runs under the HTTP side's lock, which the worker takes to
-/// forget copies, so it never forgets one whose page isn't added yet.
+/// forget copies, so it never forgets one whose page isn't added yet, and to
+/// save each page, so a copy kept for a page being archived is seen then
+/// (`NewerCopies`).
 fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
     let db = lock(&shared.db);
     let tags_later = request.tags_later;
@@ -718,6 +720,9 @@ async fn run_once<F: Fetcher, L: Llm>(
     out: &Path,
 ) -> Result<pipeline::RunSummary> {
     let started = SystemTime::now();
+    // What earlier runs read without saving, such as a run an error
+    // stopped: each page is read again.
+    fetcher.forget_reads();
     let gate = NewerCopies { shared, fetcher };
     let options = pipeline::RunOptions {
         config,
@@ -764,20 +769,32 @@ async fn run_once<F: Fetcher, L: Llm>(
 /// copy is kept: a copy is either kept before the comparison, and the page
 /// waits again, or after the page is saved, when the page is archived and
 /// gets no copy.
+///
+/// The worker tries that lock only once it holds the archive's write lock
+/// (`SaveGate`), and doesn't wait for it while it does: so no request waits
+/// behind the worker for another program's write, such as `revise-tags`'s,
+/// nor `accept` for the worker's.
 struct NewerCopies<'a, F> {
     shared: &'a Shared,
     fetcher: &'a CapturedFetcher<F>,
 }
 
 impl<F: Fetcher> pipeline::SaveGate for NewerCopies<'_, F> {
-    fn save(&self, url: &str, save: &mut dyn FnMut() -> Result<()>) -> Result<bool> {
-        let _http = lock(&self.shared.db);
+    fn try_save(&self, url: &str, save: &mut dyn FnMut() -> Result<()>) -> Option<Result<bool>> {
+        let _http = match self.shared.db.try_lock() {
+            Ok(held) => held,
+            Err(TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
         if self.fetcher.copy_changed(url) {
             self.shared.arrived.notify_one();
-            return Ok(false);
+            return Some(Ok(false));
         }
-        save()?;
-        Ok(true)
+        Some(save().map(|()| true))
+    }
+
+    fn wait(&self) {
+        drop(lock(&self.shared.db));
     }
 }
 
@@ -788,7 +805,7 @@ fn modified_before(path: &Path, before: SystemTime) -> bool {
 }
 
 /// Deletes the browser's copies no page needs any more, among those kept
-/// before `before` (one kept since may be of a page about to wait again):
+/// before `before` (a later one is left for the next run to judge):
 /// those of pages that are done or not in the archive, and half-written
 /// ones. A page still waiting, failed or unreachable keeps its copy, which
 /// trying it again reads. A copy's file name comes from its page's URL, so
@@ -1522,6 +1539,74 @@ mod tests {
         assert_eq!(run(&shared, dir.path(), &offline).await.done, 1);
         assert!(note_for(dir.path(), "https://a.example/").contains("Sourdough"));
         assert!(offline.0.borrow().is_empty(), "nothing was fetched");
+    }
+
+    #[tokio::test]
+    async fn the_same_copy_sent_again_while_the_model_works_does_not_make_the_page_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path(), 7343);
+        send(&shared, vec![page("https://a.example/", Some(&sourdough()))]);
+        let mut db = Db::open(&dir.path().join("tabkeeper.db")).unwrap();
+        let offline = Offline::default();
+        let fetcher = CapturedFetcher::recording(&offline, shared.captures.clone());
+        let llm = ReaderOnceCopied { shared: &shared };
+        let stats = run_once(
+            &shared,
+            &mut db,
+            &fetcher,
+            &llm,
+            &Config::default(),
+            &LangMode::English,
+            dir.path(),
+        )
+        .await
+        .unwrap()
+        .stats;
+        assert_eq!(stats.done, 1, "the model had that copy");
+    }
+
+    #[test]
+    fn no_request_waits_behind_the_worker_for_another_programs_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path(), 7343);
+        send(&shared, vec![page("https://a.example/", Some(&sourdough()))]);
+        let path = dir.path().join("tabkeeper.db");
+        let (held, writing) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            // Another program holds the archive's write lock for a while, as
+            // `revise-tags` can.
+            scope.spawn(move || {
+                Db::open(&path)
+                    .unwrap()
+                    .in_transaction(|| {
+                        held.send(()).unwrap();
+                        std::thread::sleep(Duration::from_millis(1500));
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            writing.recv().unwrap();
+            // The worker gets to the page's save, and waits for that lock.
+            let worker = scope.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(run(&shared, dir.path(), &Offline::default()))
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            let started = std::time::Instant::now();
+            drop(lock(&shared.db));
+            assert!(
+                started.elapsed() < Duration::from_millis(300),
+                "a request takes the HTTP side's lock at once"
+            );
+            assert_eq!(
+                worker.join().unwrap().done,
+                1,
+                "the page is saved once the write ends"
+            );
+        });
     }
 
     /// Finds a short page at every URL.

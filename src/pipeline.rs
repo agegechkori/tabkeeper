@@ -138,10 +138,18 @@ pub struct RunOptions<'a> {
 /// Holds back saving a page that should be read again first: `tabkeeper
 /// serve`'s, when the browser sent a newer copy of the page while it was
 /// being archived.
+///
+/// A page is saved in a write transaction begun before the gate is tried, so
+/// while the gate's lock is held the save never waits for another program's
+/// write, and whatever else takes that lock never waits behind one.
 pub trait SaveGate {
-    /// Runs `save`, which saves what came of `url`'s page, unless the page
-    /// should wait again instead; says whether it ran.
-    fn save(&self, url: &str, save: &mut dyn FnMut() -> Result<()>) -> Result<bool>;
+    /// Runs `save`, which saves what came of `url`'s page and commits, with
+    /// the gate's lock held, unless the page should wait again instead
+    /// (`Some(Ok(false))`, and `save` isn't run). `None` if the lock is held
+    /// elsewhere: the save waits (`wait`) and tries again.
+    fn try_save(&self, url: &str, save: &mut dyn FnMut() -> Result<()>) -> Option<Result<bool>>;
+    /// Waits until the gate's lock may be free.
+    fn wait(&self);
 }
 
 /// Where and how a page's note is written as soon as the page is saved
@@ -402,10 +410,37 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
 
     /// Saves what came of a page with `save`, through the run's `SaveGate`
     /// if it has one. False: the page waits again, and nothing was saved.
-    fn save(&self, url: &str, mut save: impl FnMut() -> Result<()>) -> Result<bool> {
-        match self.saving {
-            Some(gate) => gate.save(url, &mut save),
-            None => save().map(|()| true),
+    fn save(&self, url: &str, db: &mut Db, mut save: impl FnMut(&mut Db) -> Result<()>) -> Result<bool> {
+        let Some(gate) = self.saving else {
+            save(db)?;
+            return Ok(true);
+        };
+        loop {
+            // The archive's write lock first: waiting for another program's
+            // write, the worker doesn't hold the gate's lock.
+            db.begin_write()?;
+            let tried = gate.try_save(url, &mut || {
+                save(db)?;
+                db.commit()
+            });
+            match tried {
+                Some(Ok(true)) => return Ok(true),
+                Some(Ok(false)) => {
+                    db.rollback()?;
+                    return Ok(false);
+                }
+                Some(Err(err)) => {
+                    // Still open if the save failed before its commit.
+                    let _ = db.rollback();
+                    return Err(err);
+                }
+                // The gate's lock is held elsewhere, maybe by a request that
+                // waits for this write lock: let it go first.
+                None => {
+                    db.rollback()?;
+                    gate.wait();
+                }
+            }
         }
     }
 
@@ -519,9 +554,9 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
         let title = summary.title.trim();
         let language = summary.language.trim().to_ascii_lowercase();
         let mut db = self.db.borrow_mut();
-        let saved = self.save(&page.url, || {
+        let saved = self.save(&page.url, &mut db, |db| {
             let page_tags = if at_import {
-                resolve_tags(&db, &summary, &self.config.tags)?
+                resolve_tags(db, &summary, &self.config.tags)?
             } else {
                 Vec::new()
             };
@@ -592,7 +627,7 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
             format!("This page could not be {not_what} ({message}), so there is no summary. {title_note}");
 
         let mut db = self.db.borrow_mut();
-        self.save(&page.url, || {
+        self.save(&page.url, &mut db, |db| {
             let tag = match db.find_tag(tag_name)? {
                 Some((id, _)) => id,
                 None => db.create_tag(tag_name, Some(tag_description))?,

@@ -1,5 +1,5 @@
 import { browser, type Browser } from 'wxt/browser';
-import { getPageStates, getStatus } from './api';
+import { getPageStates } from './api';
 import {
   closePinnedItem,
   loadSettings,
@@ -15,8 +15,6 @@ import {
 export const WATCH_ALARM = 'tabkeeper:watch';
 /** A tab whose page isn't archived after this long stops waiting, and stays open. */
 export const WATCH_FOR_MS = 24 * 60 * 60 * 1000;
-/** A page seen failed this long stops its tab waiting: the server tries a page again at once if its copy came late. */
-export const FAILED_GRACE_MS = 90 * 1000;
 
 let queue: Promise<unknown> = Promise.resolve();
 
@@ -75,19 +73,22 @@ function mayClose(tab: Browser.tabs.Tab | undefined, url: string, closePinned: b
  * since the send started, which is checked again right before it closes. Each is remembered for
  * "Reopen" before any closes, with where it is at the moment it closes, as they close one after
  * another: undoing the closes in reverse puts each back. The tabs of a send newer than the one
- * "Reopen" holds replace it. If they're all the tabs the browser has, a new tab opens first, as
- * closing its last window quits some browsers. Returns how many closed.
+ * "Reopen" holds replace it. If they're all the tabs the browser has, a new tab opens before the
+ * last one closes, as closing its last window quits some browsers.
  */
 export async function closeTabs(sent: { id: number; url: string }[], send: SendRef): Promise<Closed> {
-  const none: Closed = { closed: 0, stuck: [] };
+  const none: Closed = { closed: 0, stuck: [], used: 0 };
   if (sent.length === 0) return none;
   const closePinned = await closePinnedItem.getValue().catch(() => false);
   const closing: Browser.tabs.Tab[] = [];
+  let used = 0;
   for (const { id, url } of sent) {
     const tab = await browser.tabs.get(id).catch(() => undefined);
-    if (mayClose(tab, url, closePinned) && !switchedTo(id, send.at)) closing.push(tab);
+    if (!mayClose(tab, url, closePinned)) continue;
+    if (switchedTo(id, send.at)) used += 1;
+    else closing.push(tab);
   }
-  if (closing.length === 0) return none;
+  if (closing.length === 0) return { ...none, used };
   const here = await currentSession();
   const all = await browser.tabs.query({});
   const records: ClosedTab[] = closing.map((tab, i) => {
@@ -116,23 +117,29 @@ export async function closeTabs(sent: { id: number; url: string }[], send: SendR
     );
   });
   const ids = new Set(closing.map((tab) => tab.id));
-  if (all.every((tab) => ids.has(tab.id))) {
-    await browser.tabs.create({ windowId: closing[0]!.windowId, active: true }).catch(() => undefined);
-  }
+  const everyTab = all.every((tab) => ids.has(tab.id));
   const failed = new Set<string>();
   const stuck: number[] = [];
+  let left = 0;
   for (const [i, tab] of closing.entries()) {
-    // Switched to meanwhile, maybe while the tabs before it closed: in use.
-    let stays = switchedTo(tab.id!, send.at);
-    if (!stays) {
+    // As it is now: switched to meanwhile, maybe while the tabs before it
+    // closed, or gone to another page, it stays.
+    const current = await browser.tabs.get(tab.id!).catch(() => undefined);
+    const switched = current !== undefined && switchedTo(tab.id!, send.at);
+    if (switched) used += 1;
+    let stays = current !== undefined && (switched || !mayClose(current, tab.url!, closePinned));
+    if (current !== undefined && !stays) {
+      if (everyTab && left === 0 && i === closing.length - 1) {
+        await browser.tabs.create({ windowId: current.windowId, active: true }).catch(() => undefined);
+      }
       // The tab the browser makes active in this one's place isn't one the
       // person switched to, whichever of the two events comes first.
-      noteRemoved(tab.windowId);
+      noteRemoved(current.windowId);
       try {
         await browser.tabs.remove(tab.id!);
         continue;
       } catch {
-        // Closed meanwhile, or refused for now (Chrome, while a tab is dragged).
+        // Refused for now (Chrome, while a tab is dragged), or closed meanwhile.
         stays = await browser.tabs.get(tab.id!).then(() => true, () => false);
         if (stays) stuck.push(tab.id!);
       }
@@ -140,6 +147,7 @@ export async function closeTabs(sent: { id: number; url: string }[], send: SendR
     // Not closed: nothing to reopen.
     failed.add(records[i]!.id);
     if (!stays) continue;
+    left += 1;
     // Still in its window: the tabs that close after it there are one
     // further along if it's before them, among one more tab.
     for (let j = i + 1; j < closing.length; j++) {
@@ -161,13 +169,17 @@ export async function closeTabs(sent: { id: number; url: string }[], send: SendR
       await reopenItem.setValue({ ...list, tabs });
     });
   }
-  return { closed: closing.length - failed.size, stuck };
+  return { closed: closing.length - failed.size, stuck, used };
 }
 
-/** What `closeTabs` did: how many tabs it closed, and the tabs the browser wouldn't close for now. */
+/** What `closeTabs` did. */
 export interface Closed {
+  /** How many tabs it closed. */
   closed: number;
+  /** The tabs the browser wouldn't close for now. */
   stuck: number[];
+  /** How many it left open as the person switched to them. */
+  used: number;
 }
 
 /**
@@ -355,8 +367,8 @@ let checking = false;
  * session, or has been used since it was sent. A tab whose page is archived stays open if it was
  * used meanwhile or plays sound, and waits for the next check if it's the tab in front. A tab
  * the browser won't close for now (a tab being dragged) waits for the next check too. A tab whose
- * page failed waits `FAILED_GRACE_MS`, as the server may try it again. If the server can't be
- * reached, the rest waits for the next check.
+ * page failed, or isn't in the archive, stops waiting and stays open: only another send can try
+ * the page again. If the server can't be reached, every tab waits for the next check.
  */
 export async function checkWatched(now = Date.now()): Promise<void> {
   if (checking) return;
@@ -385,20 +397,12 @@ async function check(now: number): Promise<void> {
   } catch {
     return;
   }
-  // While the server works, a failed page may still be tried again with a
-  // copy that came late: its grace runs only once the server is idle.
-  const failedNow = watched.some((w) => ['failed', 'unreachable'].includes(states.get(w.key) ?? ''));
-  const serverWorks = failedNow && (await getStatus(await loadSettings()).then((s) => s.working, () => true));
   const done = new Set<string>();
-  const failing = new Set<string>();
-  const recovered = new Set<string>();
   const closing = new Map<string, Watched[]>();
   for (const w of watched) {
     const state = states.get(w.key);
-    if (state === 'waiting' || ((state === 'failed' || state === 'unreachable') && serverWorks)) {
-      // Waiting, or tried again: its grace starts afresh if it fails again.
-      if (w.failedAt !== undefined) recovered.add(watchedId(w));
-    } else if (state === 'archived') {
+    if (state === 'waiting') continue;
+    if (state === 'archived') {
       const tab = await browser.tabs.get(w.tabId).catch(() => undefined);
       // Switched to since it was sent, maybe while this check waited for the
       // server, or playing sound: in use, it stays open.
@@ -410,10 +414,8 @@ async function check(now: number): Promise<void> {
       if (tab?.active && (await focused(tab.windowId))) continue;
       done.add(watchedId(w));
       closing.set(w.send, [...(closing.get(w.send) ?? []), w]);
-    } else if (state === 'failed' || state === 'unreachable') {
-      if (w.failedAt === undefined) failing.add(watchedId(w));
-      else if (now - w.failedAt > FAILED_GRACE_MS) done.add(watchedId(w));
     } else {
+      // Failed, unreachable, or not in the archive.
       done.add(watchedId(w));
     }
   }
@@ -428,14 +430,7 @@ async function check(now: number): Promise<void> {
   }
   // Read again: a send may have added tabs meanwhile.
   await exclusive(async () => {
-    const rest = (await watchedItem.getValue())
-      .filter((w) => !done.has(watchedId(w)))
-      .map((w) => {
-        if (failing.has(watchedId(w))) return { ...w, failedAt: now };
-        if (!recovered.has(watchedId(w))) return w;
-        const { failedAt: _, ...again } = w;
-        return again;
-      });
+    const rest = (await watchedItem.getValue()).filter((w) => !done.has(watchedId(w)));
     await watchedItem.setValue(rest);
     if (rest.length === 0) await browser.alarms.clear(WATCH_ALARM);
   });

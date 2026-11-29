@@ -200,19 +200,26 @@ export function planClosing<T extends TabInfo>(
 export interface ClosingCounts {
   closed: number;
   later: number;
+  /** Tabs left open as the person switched to them after sending them. */
+  inUse: number;
   archived: number;
   fetched: number;
   views: number;
 }
 
 /** What closing did, to follow `describe`. */
-export function describeClosing({ closed, later, archived, fetched, views }: ClosingCounts, told: boolean): string {
+export function describeClosing(
+  { closed, later, inUse, archived, fetched, views }: ClosingCounts,
+  told: boolean,
+): string {
   if (!told) return " This tabkeeper doesn't say which tabs it has, so none were closed: update it to close tabs.";
+  const them = (n: number) => (n === 1 ? 'it' : 'them');
   const parts = [
     closed > 0 && `Closed ${count(closed, 'tab', 'tabs')}.`,
     later > 0 && `${count(later, 'tab closes', 'tabs close')} once archived.`,
+    inUse > 0 && `${count(inUse, 'tab stays', 'tabs stay')} open: you switched to ${them(inUse)} after sending ${them(inUse)}.`,
     archived > 0 &&
-      `${count(archived, 'tab stays', 'tabs stay')} open: ${archived === 1 ? 'its page was' : 'their pages were'} archived before, and the archive keeps that copy.`,
+      `${count(archived, 'tab stays', 'tabs stay')} open: ${archived === 1 ? 'its page was' : 'their pages were'} already archived, and the archive keeps that copy.`,
     fetched > 0 &&
       `${count(fetched, 'tab stays', 'tabs stay')} open: the browser couldn't give ${fetched === 1 ? 'its page' : 'their pages'}, so tabkeeper fetches ${fetched === 1 ? 'it' : 'them'} itself.`,
     views > 0 &&

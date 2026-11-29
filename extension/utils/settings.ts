@@ -42,8 +42,6 @@ export interface Watched {
   session: string;
   /** It was made the active tab after it was sent: someone uses it, so it stays open. */
   used?: boolean;
-  /** When its page was first seen failed: such a page may be tried again at once, so it waits a little. */
-  failedAt?: number;
 }
 export const watchedItem = storage.defineItem<Watched[]>('local:closeWatch', { fallback: [] });
 

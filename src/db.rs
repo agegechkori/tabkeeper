@@ -231,8 +231,9 @@ fn blob_to_vector(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// A page's tags in place of the ones it had, in order.
-fn replace_page_tags(tx: &rusqlite::Transaction, page_id: i64, tags: &[(String, i64)]) -> Result<()> {
+/// A page's tags in place of the ones it had, in order, in a transaction or
+/// savepoint `tx` of the connection.
+fn replace_page_tags(tx: &rusqlite::Connection, page_id: i64, tags: &[(String, i64)]) -> Result<()> {
     tx.execute("DELETE FROM page_tags WHERE page_id = ?1", [page_id])?;
     for (position, (raw, tag_id)) in tags.iter().enumerate() {
         tx.execute(
@@ -399,6 +400,24 @@ impl Db {
         Ok(())
     }
 
+    /// Begins a write transaction on this connection at once (IMMEDIATE),
+    /// waiting as long as the busy timeout allows for another connection's
+    /// to end. `commit` or `rollback` ends it.
+    pub fn begin_write(&self) -> Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    pub fn commit(&self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    pub fn rollback(&self) -> Result<()> {
+        self.conn.execute_batch("ROLLBACK")?;
+        Ok(())
+    }
+
     /// Runs `f` in one write transaction on this connection, begun at once
     /// (IMMEDIATE, so a write later in it can't fail on a stale read):
     /// other connections see all of its writes, or none if it fails.
@@ -513,7 +532,8 @@ impl Db {
         )
     }
 
-    /// `tags_pending`: None keeps the page's value.
+    /// `tags_pending`: None keeps the page's value. A savepoint, so it can be
+    /// part of a transaction already begun (`begin_write`).
     fn save(
         &mut self,
         page_id: i64,
@@ -523,7 +543,7 @@ impl Db {
         tags_pending: Option<bool>,
     ) -> Result<()> {
         let (kind, message) = error.unzip();
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         tx.execute(
             "UPDATE pages SET status = ?2, error_kind = ?3, error = ?4, title = ?5, summary = ?6, lang = ?7,
                               processed_at = ?8, page_title = ?9, tags_pending = COALESCE(?10, tags_pending)
