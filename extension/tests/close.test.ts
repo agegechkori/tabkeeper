@@ -48,6 +48,14 @@ function openTab(url: string, props: Partial<Browser.tabs.Tab> = {}): number {
   return id;
 }
 
+/** Drags a tab to `index` of a window, as the person can. */
+function moveTab(id: number, windowId: number, index: number): void {
+  const tab = tabs.get(id)!;
+  for (const t of inWindow(tab.windowId)) if (t.index > tab.index) t.index -= 1;
+  for (const t of inWindow(windowId)) if (t.id !== id && t.index >= index) t.index += 1;
+  Object.assign(tab, { windowId, index });
+}
+
 const urlsOf = (windowId: number) => inWindow(windowId).map((t) => t.url);
 const urls = () => [...tabs.values()].map((t) => t.url).sort();
 const sent = (...ids: number[]) => ids.map((id) => ({ id, url: tabs.get(id)!.url! }));
@@ -177,6 +185,58 @@ describe('closing sent tabs', () => {
     }) as never);
     expect(await closeTabs(sent(a, b), send())).toEqual({ closed: 1, stuck: [], used: 0 });
     expect(urls()).toEqual(['https://b.example/next']);
+  });
+
+  it('keeps the browser open when the person closes its other last tab meanwhile', async () => {
+    const a = openTab('https://a.example/');
+    const b = openTab('https://b.example/');
+    const query = vi.mocked(browser.tabs.query);
+    const original = query.getMockImplementation() as (info: Browser.tabs.QueryInfo) => Promise<Browser.tabs.Tab[]>;
+    query.mockImplementationOnce(original as never).mockImplementationOnce((async (info: Browser.tabs.QueryInfo) => {
+      tabs.delete(b);
+      return original(info);
+    }) as never);
+    expect((await closeTabs(sent(a, b), send())).closed).toBe(1);
+    expect(urls()).toEqual(['about:newtab']);
+  });
+
+  it('keeps the browser open when two closes at once take its last tabs', async () => {
+    const a = openTab('https://a.example/');
+    const b = openTab('https://b.example/');
+    const closed = await Promise.all([closeTabs(sent(a), send()), closeTabs(sent(b), send())]);
+    expect(closed.map((c) => c.closed)).toEqual([1, 1]);
+    expect(urls()).toEqual(['about:newtab']);
+  });
+
+  it("opens a window to keep the browser open if its window takes no new tab, and else leaves the last tab", async () => {
+    const a = openTab('https://a.example/');
+    vi.mocked(browser.tabs.create).mockRejectedValueOnce(new Error('a popup window'));
+    expect((await closeTabs(sent(a), send())).closed).toBe(1);
+    expect(browser.windows.create).toHaveBeenCalledTimes(1);
+    const b = openTab('https://b.example/');
+    vi.mocked(browser.tabs.create).mockRejectedValueOnce(new Error('a popup window'));
+    vi.mocked(browser.windows.create).mockRejectedValueOnce(new Error('no window'));
+    expect((await closeTabs(sent(b), send())).closed).toBe(0);
+    expect(urls()).toEqual(['https://b.example/']);
+  });
+
+  it('reopens a tab where it was when it closed, though it was moved after it was sent', async () => {
+    openTab('https://keep.example/');
+    const a = openTab('https://a.example/');
+    openTab('https://other.example/', { windowId: 2 });
+    const query = vi.mocked(browser.tabs.query);
+    const original = query.getMockImplementation() as (info: Browser.tabs.QueryInfo) => Promise<Browser.tabs.Tab[]>;
+    query.mockImplementationOnce((async (info: Browser.tabs.QueryInfo) => {
+      const all = await original(info);
+      moveTab(a, 2, 0);
+      return all;
+    }) as never);
+    expect((await closeTabs(sent(a), send())).closed).toBe(1);
+    await reopenClosed();
+    expect([urlsOf(1), urlsOf(2)]).toEqual([
+      ['https://keep.example/'],
+      ['https://a.example/', 'https://other.example/'],
+    ]);
   });
 
   it('opens a new tab before closing every tab the browser has, so it stays open', async () => {

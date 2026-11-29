@@ -68,15 +68,33 @@ function mayClose(tab: Browser.tabs.Tab | undefined, url: string, closePinned: b
   );
 }
 
+let closingQueue: Promise<unknown> = Promise.resolve();
+
 /**
  * Closes these tabs of `send`, each if it may (`mayClose`) and the person hasn't switched to it
- * since the send started, which is checked again right before it closes. Each is remembered for
- * "Reopen" before any closes, with where it is at the moment it closes, as they close one after
- * another: undoing the closes in reverse puts each back. The tabs of a send newer than the one
- * "Reopen" holds replace it. If they're all the tabs the browser has, a new tab opens before the
- * last one closes, as closing its last window quits some browsers.
+ * since the send started, both checked again right before it closes. Each is remembered for
+ * "Reopen" before any closes, then with where it was at the moment it closed, as they close one
+ * after another: undoing the closes in reverse puts each back. The tabs of a send newer than the
+ * one "Reopen" holds replace it. Before the browser's last tab closes a new one opens, as closing
+ * its last window quits some browsers; one call closes at a time, so two can't close the last
+ * tabs between them.
  */
-export async function closeTabs(sent: { id: number; url: string }[], send: SendRef): Promise<Closed> {
+export function closeTabs(sent: { id: number; url: string }[], send: SendRef): Promise<Closed> {
+  const run = closingQueue.then(
+    () => closeNow(sent, send),
+    () => closeNow(sent, send),
+  );
+  closingQueue = run.catch(() => undefined);
+  return run;
+}
+
+/** Opens a tab in this window, or else a new window, so the browser stays open; says whether it could. */
+async function keepBrowserOpen(windowId: number): Promise<boolean> {
+  if (await browser.tabs.create({ windowId, active: true }).then(() => true, () => false)) return true;
+  return browser.windows.create({}).then(() => true, () => false);
+}
+
+async function closeNow(sent: { id: number; url: string }[], send: SendRef): Promise<Closed> {
   const none: Closed = { closed: 0, stuck: [], used: 0 };
   if (sent.length === 0) return none;
   const closePinned = await closePinnedItem.getValue().catch(() => false);
@@ -91,6 +109,8 @@ export async function closeTabs(sent: { id: number; url: string }[], send: SendR
   if (closing.length === 0) return { ...none, used };
   const here = await currentSession();
   const all = await browser.tabs.query({});
+  // Where each will be when it closes if they all close in turn, kept in
+  // case the closing stops part way, then made exact as each closes.
   const records: ClosedTab[] = closing.map((tab, i) => {
     const earlier = closing.slice(0, i).filter((t) => t.windowId === tab.windowId);
     const before = earlier.filter((t) => t.index < tab.index).length;
@@ -116,59 +136,52 @@ export async function closeTabs(sent: { id: number; url: string }[], send: SendR
         : { ...list, tabs: [...list.tabs, ...records] },
     );
   });
-  const ids = new Set(closing.map((tab) => tab.id));
-  const everyTab = all.every((tab) => ids.has(tab.id));
+  // Not closed: nothing to reopen.
   const failed = new Set<string>();
   const stuck: number[] = [];
-  let left = 0;
   for (const [i, tab] of closing.entries()) {
     // As it is now: switched to meanwhile, maybe while the tabs before it
-    // closed, or gone to another page, it stays.
+    // closed, gone to another page, or closed, it's left as it is.
     const current = await browser.tabs.get(tab.id!).catch(() => undefined);
     const switched = current !== undefined && switchedTo(tab.id!, send.at);
     if (switched) used += 1;
-    let stays = current !== undefined && (switched || !mayClose(current, tab.url!, closePinned));
-    if (current !== undefined && !stays) {
-      if (everyTab && left === 0 && i === closing.length - 1) {
-        await browser.tabs.create({ windowId: current.windowId, active: true }).catch(() => undefined);
-      }
-      // The tab the browser makes active in this one's place isn't one the
-      // person switched to, whichever of the two events comes first.
-      noteRemoved(current.windowId);
-      try {
-        await browser.tabs.remove(tab.id!);
+    if (current === undefined || switched || !mayClose(current, tab.url!, closePinned)) {
+      failed.add(records[i]!.id);
+      continue;
+    }
+    let open = await browser.tabs.query({});
+    if (open.every((t) => t.id === tab.id)) {
+      // The browser's last tab: it stays if nothing else can keep it open.
+      if (!(await keepBrowserOpen(current.windowId))) {
+        failed.add(records[i]!.id);
         continue;
-      } catch {
-        // Refused for now (Chrome, while a tab is dragged), or closed meanwhile.
-        stays = await browser.tabs.get(tab.id!).then(() => true, () => false);
-        if (stays) stuck.push(tab.id!);
       }
+      open = await browser.tabs.query({});
     }
-    // Not closed: nothing to reopen.
-    failed.add(records[i]!.id);
-    if (!stays) continue;
-    left += 1;
-    // Still in its window: the tabs that close after it there are one
-    // further along if it's before them, among one more tab.
-    for (let j = i + 1; j < closing.length; j++) {
-      const after = closing[j]!;
-      if (after.windowId !== tab.windowId) continue;
-      const record = records[j]!;
-      records[j] = {
-        ...record,
-        index: (record.index ?? 0) + (tab.index < after.index ? 1 : 0),
-        windowTabs: (record.windowTabs ?? 0) + 1,
-      };
+    const at = open.find((t) => t.id === tab.id) ?? current;
+    records[i] = {
+      ...records[i]!,
+      windowId: at.windowId,
+      index: at.index,
+      windowTabs: open.filter((t) => t.windowId === at.windowId).length,
+    };
+    // The tab the browser makes active in this one's place isn't one the
+    // person switched to, whichever of the two events comes first.
+    noteRemoved(at.windowId);
+    try {
+      await browser.tabs.remove(tab.id!);
+    } catch {
+      // Refused for now (Chrome, while a tab is dragged), or closed meanwhile.
+      failed.add(records[i]!.id);
+      if (await browser.tabs.get(tab.id!).then(() => true, () => false)) stuck.push(tab.id!);
     }
   }
-  if (failed.size > 0) {
-    const fixed = new Map(records.map((r) => [r.id, r]));
-    await exclusive(async () => {
-      const list = await reopenItem.getValue();
-      const tabs = list.tabs.filter((r) => !failed.has(r.id)).map((r) => fixed.get(r.id) ?? r);
-      await reopenItem.setValue({ ...list, tabs });
-    });
-  }
+  const exact = new Map(records.map((r) => [r.id, r]));
+  await exclusive(async () => {
+    const list = await reopenItem.getValue();
+    const tabs = list.tabs.filter((r) => !failed.has(r.id)).map((r) => exact.get(r.id) ?? r);
+    await reopenItem.setValue({ ...list, tabs });
+  });
   return { closed: closing.length - failed.size, stuck, used };
 }
 
