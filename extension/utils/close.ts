@@ -55,20 +55,28 @@ export function newSend(): SendRef {
 }
 
 /**
- * Whether a sent tab may close: it still shows the address that was sent, it isn't in a private
- * window (closing and reopening it would put its address in the normal history), and it isn't
- * pinned unless pinned tabs may close.
+ * Whether a sent tab may close: it still shows the address that was sent and isn't on its way to
+ * another (Chrome's `pendingUrl`: a link just clicked), it isn't in a private window (closing and
+ * reopening it would put its address in the normal history), and it isn't pinned unless pinned
+ * tabs may close.
  */
 function mayClose(tab: Browser.tabs.Tab | undefined, url: string, closePinned: boolean): tab is Browser.tabs.Tab {
-  return tab !== undefined && tab.url === url && !tab.incognito && (closePinned || !tab.pinned);
+  return (
+    tab !== undefined &&
+    tab.url === url &&
+    (tab.pendingUrl === undefined || tab.pendingUrl === url) &&
+    !tab.incognito &&
+    (closePinned || !tab.pinned)
+  );
 }
 
 /**
- * Closes these tabs of `send`, each if it may (`mayClose`). Each is remembered for "Reopen" before
- * any closes, with where it is at the moment it closes, as they close one after another: undoing
- * the closes in reverse puts each back. The tabs of a send newer than the one "Reopen" holds
- * replace it. If they're all the tabs the browser has, a new tab opens first, as closing its last
- * window quits some browsers. Returns how many closed.
+ * Closes these tabs of `send`, each if it may (`mayClose`) and the person hasn't switched to it
+ * since the send started, which is checked again right before it closes. Each is remembered for
+ * "Reopen" before any closes, with where it is at the moment it closes, as they close one after
+ * another: undoing the closes in reverse puts each back. The tabs of a send newer than the one
+ * "Reopen" holds replace it. If they're all the tabs the browser has, a new tab opens first, as
+ * closing its last window quits some browsers. Returns how many closed.
  */
 export async function closeTabs(sent: { id: number; url: string }[], send: SendRef): Promise<Closed> {
   const none: Closed = { closed: 0, stuck: [] };
@@ -77,7 +85,7 @@ export async function closeTabs(sent: { id: number; url: string }[], send: SendR
   const closing: Browser.tabs.Tab[] = [];
   for (const { id, url } of sent) {
     const tab = await browser.tabs.get(id).catch(() => undefined);
-    if (mayClose(tab, url, closePinned)) closing.push(tab);
+    if (mayClose(tab, url, closePinned) && !switchedTo(id, send.at)) closing.push(tab);
   }
   if (closing.length === 0) return none;
   const here = await currentSession();
@@ -114,19 +122,43 @@ export async function closeTabs(sent: { id: number; url: string }[], send: SendR
   const failed = new Set<string>();
   const stuck: number[] = [];
   for (const [i, tab] of closing.entries()) {
-    try {
-      await browser.tabs.remove(tab.id!);
-    } catch {
-      // Not closed: nothing to reopen. Closed meanwhile, or refused for now
-      // (Chrome, while a tab is dragged).
-      failed.add(records[i]!.id);
-      if (await browser.tabs.get(tab.id!).then(() => true, () => false)) stuck.push(tab.id!);
+    // Switched to meanwhile, maybe while the tabs before it closed: in use.
+    let stays = switchedTo(tab.id!, send.at);
+    if (!stays) {
+      // The tab the browser makes active in this one's place isn't one the
+      // person switched to, whichever of the two events comes first.
+      noteRemoved(tab.windowId);
+      try {
+        await browser.tabs.remove(tab.id!);
+        continue;
+      } catch {
+        // Closed meanwhile, or refused for now (Chrome, while a tab is dragged).
+        stays = await browser.tabs.get(tab.id!).then(() => true, () => false);
+        if (stays) stuck.push(tab.id!);
+      }
+    }
+    // Not closed: nothing to reopen.
+    failed.add(records[i]!.id);
+    if (!stays) continue;
+    // Still in its window: the tabs that close after it there are one
+    // further along if it's before them, among one more tab.
+    for (let j = i + 1; j < closing.length; j++) {
+      const after = closing[j]!;
+      if (after.windowId !== tab.windowId) continue;
+      const record = records[j]!;
+      records[j] = {
+        ...record,
+        index: (record.index ?? 0) + (tab.index < after.index ? 1 : 0),
+        windowTabs: (record.windowTabs ?? 0) + 1,
+      };
     }
   }
   if (failed.size > 0) {
+    const fixed = new Map(records.map((r) => [r.id, r]));
     await exclusive(async () => {
       const list = await reopenItem.getValue();
-      await reopenItem.setValue({ ...list, tabs: list.tabs.filter((r) => !failed.has(r.id)) });
+      const tabs = list.tabs.filter((r) => !failed.has(r.id)).map((r) => fixed.get(r.id) ?? r);
+      await reopenItem.setValue({ ...list, tabs });
     });
   }
   return { closed: closing.length - failed.size, stuck };
@@ -246,20 +278,33 @@ const removed = new Map<number, number>();
 /** An activation this soon after a close in its window is the browser's, not the person's. */
 const AFTER_CLOSE_MS = 1000;
 
-/** Waits for these tabs' pages to be archived, to close them then. A tab switched to since it was sent is in use. */
-export function watch(entries: Watched[]): Promise<void> {
-  if (entries.length === 0) return Promise.resolve();
-  const marked = entries.map((w) => ((activated.get(w.tabId) ?? 0) >= w.since ? { ...w, used: true } : w));
+/**
+ * Waits for these tabs' pages to be archived, to close them then. A tab switched to since it was
+ * sent is in use: it doesn't wait. Returns how many wait.
+ */
+export function watch(entries: Watched[]): Promise<number> {
+  const waiting = entries.filter((w) => !usedSince(w));
+  if (waiting.length === 0) return Promise.resolve(0);
   return exclusive(async () => {
-    await watchedItem.setValue([...(await watchedItem.getValue()), ...marked]);
+    await watchedItem.setValue([...(await watchedItem.getValue()), ...waiting]);
     // Set again, the alarm would start its half minute over: sends in a row
     // would put off every check.
     if (!(await browser.alarms.get(WATCH_ALARM))) await browser.alarms.create(WATCH_ALARM, { periodInMinutes: 0.5 });
+    return waiting.length;
   });
 }
 
-/** Whether the person switched to the tab since it was sent, as far as this background knows. */
-const usedSince = (w: Watched) => (activated.get(w.tabId) ?? 0) >= w.since;
+/** Whether the person switched to the tab at or after `since`, as far as this background knows. */
+const switchedTo = (tabId: number, since: number) => (activated.get(tabId) ?? 0) >= since;
+
+/** Whether the person switched to the tab since it was sent. */
+const usedSince = (w: Watched) => switchedTo(w.tabId, w.since);
+
+/** Forgets the switches and closes seen so far, as a background that starts anew does (tests). */
+export function forgetSwitches(): void {
+  activated.clear();
+  removed.clear();
+}
 
 /** A tab of this window closed: the next activation in it may be the browser's. */
 export function noteRemoved(windowId: number): void {
@@ -372,13 +417,14 @@ async function check(now: number): Promise<void> {
       done.add(watchedId(w));
     }
   }
+  // A tab switched to meanwhile stays open: closeTabs checks right before
+  // each close.
   for (const tabs of closing.values()) {
-    const still = tabs.filter((w) => !usedSince(w));
     const { stuck } = await closeTabs(
-      still.map((w) => ({ id: w.tabId, url: w.url })),
+      tabs.map((w) => ({ id: w.tabId, url: w.url })),
       { id: tabs[0]!.send, at: tabs[0]!.since },
     );
-    for (const w of still) if (stuck.includes(w.tabId)) done.delete(watchedId(w));
+    for (const w of tabs) if (stuck.includes(w.tabId)) done.delete(watchedId(w));
   }
   // Read again: a send may have added tabs meanwhile.
   await exclusive(async () => {

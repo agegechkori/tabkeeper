@@ -200,7 +200,7 @@ group('planClosing', () => {
     page('duplicate', 'https://c.example/', false, 2), // another tab of c
     page('duplicate', 'https://a.example/', true, 0), // another tab of a
   ];
-  const ids = (list: TabInfo[]) => list.map((t) => t.id);
+  const ids = (list: { tab: TabInfo }[]) => list.map(({ tab }) => tab.id);
 
   it('closes nothing when told never, or without the answer tab by tab', () => {
     const nothing = { now: [], later: [], archived: 0, fetched: 0, views: 0 };
@@ -292,6 +292,11 @@ group('planClosing', () => {
     expect(planClosing(two, answers, 'archived', false).later.map(({ tab }) => tab.id)).toEqual([1, 2]);
     const before = [page('archived', 'https://a.example/', false), page('archived', 'https://a.example/', false)];
     expect(planClosing(two, before, 'kept', false).archived).toBe(2);
+    // Archived from the web, as the first tab gave no copy: the second tab's
+    // stays open as one of a page archived before, not as one to fetch.
+    const fetched = [page('added', 'https://a.example/', false), page('archived', 'https://a.example/', false)];
+    const plan = planClosing(two, fetched, 'kept', false);
+    expect([plan.now, plan.fetched, plan.archived]).toEqual([[], 1, 1]);
   });
 
   it('keeps answers tab by tab only if every batch gave them, with repeats pointing across batches', () => {

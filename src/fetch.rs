@@ -231,11 +231,11 @@ impl<F: Fetcher> Fetcher for CachedFetcher<F> {
 pub struct CapturedFetcher<F> {
     inner: F,
     dir: PathBuf,
-    /// The pages fetched from the web instead, when `recording`, with their
-    /// copy's file as it was when the fetch ended (`copy_stamp`): none, or
-    /// one that couldn't be read. A different stamp later is a copy sent
-    /// since.
-    fetched: Option<std::cell::RefCell<Vec<(String, CopyStamp)>>>,
+    /// When `recording`: each page's copy as it was when the page was read
+    /// (`copy_stamp`), from that copy or, if it had none or one that
+    /// couldn't be read, from the web. A different stamp later is a copy
+    /// sent since.
+    read: Option<std::cell::RefCell<std::collections::HashMap<String, CopyStamp>>>,
 }
 
 /// A kept copy's file as it is: when it was written and its size, or `None`
@@ -253,42 +253,56 @@ impl<F: Fetcher> CapturedFetcher<F> {
         Self {
             inner,
             dir,
-            fetched: None,
+            read: None,
         }
     }
 
-    /// Also records the pages it fetches from the web (`take_fetched`), as
+    /// Also notes each page's copy as it was when the page was read, so
+    /// `copy_changed` can tell whether the browser sent one since, as
     /// `serve` needs.
     pub fn recording(inner: F, dir: PathBuf) -> Self {
         Self {
-            fetched: Some(std::cell::RefCell::default()),
+            read: Some(std::cell::RefCell::default()),
             ..Self::new(inner, dir)
         }
     }
 
-    /// The pages fetched from the web since the last call, with their copy's
-    /// stamp when each fetch ended.
-    pub fn take_fetched(&self) -> Vec<(String, CopyStamp)> {
-        self.fetched.as_ref().map(|f| f.take()).unwrap_or_default()
+    /// Whether the browser sent a copy of `url`'s page since the page was
+    /// last read (`fetch`), from the web or from an older copy. Forgets
+    /// what the read noted. False when not `recording`.
+    pub fn copy_changed(&self, url: &str) -> bool {
+        let Some(then) = self.read.as_ref().and_then(|read| read.borrow_mut().remove(url)) else {
+            return false;
+        };
+        // A copy deleted since isn't one sent since.
+        let now = copy_stamp(&self.dir, url);
+        now.is_some() && now != then
+    }
+
+    /// Reads the copy kept for `url`, noting its stamp, taken first: a copy
+    /// written after the read shows as one sent since.
+    fn read_copy(&self, url: &str) -> Option<FetchedPage> {
+        let stamp = self.read.as_ref().map(|_| copy_stamp(&self.dir, url));
+        let page = read_saved(&self.dir, url);
+        if let (Some(read), Some(stamp)) = (&self.read, stamp) {
+            read.borrow_mut().insert(url.to_string(), stamp);
+        }
+        page
     }
 }
 
 impl<F: Fetcher> Fetcher for CapturedFetcher<F> {
     async fn fetch(&self, url: &str) -> Result<FetchedPage, FetchError> {
-        if let Some(page) = read_saved(&self.dir, url) {
+        if let Some(page) = self.read_copy(url) {
             return Ok(page);
         }
         let fetched = self.inner.fetch(url).await;
-        // Before reading, so a copy written after the read shows as new.
-        let stamp = self.fetched.as_ref().map(|_| copy_stamp(&self.dir, url));
         // The browser may send its copy while the page is being fetched (a
         // tab reloaded and sent again): that copy is what the person saw, so
-        // it wins over the fetch, failed or not.
-        if let Some(page) = read_saved(&self.dir, url) {
+        // it wins over the fetch, failed or not. If none came, the stamp
+        // noted is from after the fetch, which the page's result goes with.
+        if let Some(page) = self.read_copy(url) {
             return Ok(page);
-        }
-        if let (Some(list), Some(stamp)) = (&self.fetched, stamp) {
-            list.borrow_mut().push((url.to_string(), stamp));
         }
         fetched
     }

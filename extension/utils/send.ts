@@ -126,7 +126,7 @@ const WAITS = ['added', 'retried', 'waiting', 'duplicate'];
 
 /** Which sent tabs close now, which once their pages are archived, and how many stay as archived before. */
 export interface ClosingPlan<T> {
-  now: T[];
+  now: { tab: T; key: string }[];
   later: { tab: T; key: string }[];
   /** Tabs of pages archived before: they stay open, as the archive keeps its earlier copy. */
   archived: number;
@@ -185,7 +185,9 @@ export function planClosing<T extends TabInfo>(
     } else if ((fragments.get(sent.key)?.size ?? 0) > 1) {
       plan.views += 1;
     } else if (close === 'kept') {
-      if (page.kept || keptKeys.has(sent.key)) plan.now.push(tab);
+      if (page.kept || keptKeys.has(sent.key)) plan.now.push({ tab, key: sent.key });
+      // Archived from the web while this send went on: the archive keeps that copy.
+      else if (archivedHere) plan.archived += 1;
       else plan.fetched += 1;
     } else {
       plan.later.push({ tab, key: sent.key });

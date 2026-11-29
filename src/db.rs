@@ -166,9 +166,6 @@ pub struct PendingPage {
     pub id: i64,
     pub url: String,
     pub browser_title: Option<String>,
-    /// A done page archived anew (`requeue_page`): if that fails, it keeps
-    /// its result rather than becoming a stub.
-    pub refresh: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -438,16 +435,14 @@ impl Db {
     }
 
     pub fn pending_pages(&self) -> Result<Vec<PendingPage>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, url, browser_title, ifnull(error_kind = 'refresh', 0) FROM pages
-                 WHERE status = 'pending' ORDER BY id",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, url, browser_title FROM pages WHERE status = 'pending' ORDER BY id")?;
         let rows = stmt.query_map([], |r| {
             Ok(PendingPage {
                 id: r.get(0)?,
                 url: r.get(1)?,
                 browser_title: r.get(2)?,
-                refresh: r.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -762,31 +757,6 @@ impl Db {
             .conn
             .query_row("SELECT status FROM pages WHERE url = ?1", [url], |r| r.get(0))
             .optional()?)
-    }
-
-    /// Makes a processed page wait again, to be archived anew: done, failed
-    /// or unreachable. A done page waits as a refresh (`error_kind`
-    /// 'refresh', `PendingPage::refresh`): it keeps its result, which it gets
-    /// back if archiving it anew fails (`restore_done`). Returns whether it
-    /// was one.
-    pub fn requeue_page(&self, url: &str) -> Result<bool> {
-        Ok(self.conn.execute(
-            "UPDATE pages SET status = 'pending', error = NULL,
-                              error_kind = CASE WHEN status = 'done' THEN 'refresh' END
-             WHERE url = ?1 AND status IN ('done', 'failed', 'unreachable')",
-            [url],
-        )? == 1)
-    }
-
-    /// A refresh that failed (`requeue_page`): the page is done again, with
-    /// the result it kept.
-    pub fn restore_done(&self, page_id: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE pages SET status = 'done', error = NULL, error_kind = NULL
-             WHERE id = ?1 AND status = 'pending' AND error_kind = 'refresh'",
-            [page_id],
-        )?;
-        Ok(())
     }
 
     /// A page's status, its note's file name and when it was last saved.

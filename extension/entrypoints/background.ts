@@ -88,13 +88,16 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
     if (close !== 'never' && pages.length > 0) {
       const closePinned = await closePinnedItem.getValue().catch(() => false);
       const plan = planClosing(sent, received.pages, close, closePinned);
-      const { closed } = await closeTabs(
-        plan.now.map((tab) => ({ id: tab.id!, url: tab.url! })),
+      const { closed, stuck } = await closeTabs(
+        plan.now.map(({ tab }) => ({ id: tab.id!, url: tab.url! })),
         sendRef,
       );
+      // A tab the browser wouldn't close for now (one being dragged) closes
+      // once its page is archived instead.
+      const retry = plan.now.filter(({ tab }) => stuck.includes(tab.id!));
       const session = await currentSession();
-      await watch(
-        plan.later.map(({ tab, key }) => ({
+      const later = await watch(
+        [...plan.later, ...retry].map(({ tab, key }) => ({
           tabId: tab.id!,
           url: tab.url!,
           key,
@@ -104,7 +107,7 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
         })),
       );
       closing = describeClosing(
-        { closed, later: plan.later.length, archived: plan.archived, fetched: plan.fetched, views: plan.views },
+        { closed, later, archived: plan.archived, fetched: plan.fetched, views: plan.views },
         received.pages !== undefined,
       );
     }

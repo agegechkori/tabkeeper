@@ -6,6 +6,7 @@ import {
   closeTabs,
   currentSession,
   FAILED_GRACE_MS,
+  forgetSwitches,
   noteActivated,
   noteRemoved,
   reopenClosed,
@@ -55,6 +56,9 @@ const reopenUrls = async () => (await reopenItem.getValue()).tabs.map((t) => t.u
 
 beforeEach(async () => {
   fakeBrowser.reset();
+  // Closing tabs marks their windows: a switch in one within a second
+  // would be taken for the browser's in the next test.
+  forgetSwitches();
   tabs = new Map();
   inFront = 1;
   vi.spyOn(browser.tabs, 'get').mockImplementation(async (id: number) => {
@@ -117,6 +121,50 @@ describe('closing sent tabs', () => {
     const later = send(Date.now() + 1);
     expect((await closeTabs(sent(c), later)).closed).toBe(1);
     expect(await reopenUrls()).toEqual(['https://c.example/']);
+  });
+
+  it('leaves a tab on its way to another page open, as after a link was clicked in it', async () => {
+    openTab('https://keep.example/');
+    const a = openTab('https://a.example/', { pendingUrl: 'https://a.example/next' });
+    expect((await closeTabs(sent(a), send())).closed).toBe(0);
+  });
+
+  it('leaves a tab switched to since the send started, but not the one the browser makes active as a tab closes', async () => {
+    openTab('https://keep.example/');
+    const started = send();
+    const a = openTab('https://a.example/', { active: true });
+    const b = openTab('https://b.example/');
+    const c = openTab('https://c.example/');
+    const d = openTab('https://d.example/', { windowId: 2 });
+    openTab('https://other.example/', { windowId: 2 });
+    // Switched to while the tabs were read and sent.
+    await noteActivated(b, 1);
+    const remove = vi.mocked(browser.tabs.remove);
+    const original = remove.getMockImplementation() as (ids: number | number[]) => Promise<void>;
+    remove.mockImplementationOnce((async (ids: number | number[]) => {
+      await original(ids);
+      // The browser makes the next tab active, before saying the tab
+      // closed, and the person switches to a tab in another window.
+      await noteActivated(c, 1);
+      await noteActivated(d, 2);
+    }) as never);
+    expect((await closeTabs(sent(a, b, c, d), started)).closed).toBe(2);
+    expect(urls()).toEqual(['https://b.example/', 'https://d.example/', 'https://keep.example/', 'https://other.example/']);
+    expect(await reopenUrls()).toEqual(['https://a.example/', 'https://c.example/']);
+  });
+
+  it('reopens tabs where they were when a tab between them stayed open', async () => {
+    openTab('https://keep.example/');
+    const [a, b, c] = ['a', 'b', 'c'].map((name) => openTab(`https://${name}.example/`));
+    const remove = vi.mocked(browser.tabs.remove);
+    const original = remove.getMockImplementation() as (ids: number | number[]) => Promise<void>;
+    remove.mockImplementationOnce(original as never).mockImplementationOnce(async () => {
+      throw new Error('Tabs cannot be edited right now (user may be dragging a tab).');
+    });
+    expect(await closeTabs(sent(a!, b!, c!), send())).toEqual({ closed: 2, stuck: [b] });
+    expect(urlsOf(1)).toEqual(['https://keep.example/', 'https://b.example/']);
+    await reopenClosed();
+    expect(urlsOf(1)).toEqual(['https://keep.example/', 'https://a.example/', 'https://b.example/', 'https://c.example/']);
   });
 
   it('opens a new tab before closing every tab the browser has, so it stays open', async () => {
@@ -395,6 +443,15 @@ describe('closing tabs once their pages are archived', () => {
     await checkWatched(now + 30_000);
     expect(urls()).not.toContain('https://a.example/');
     expect(await reopenUrls()).toEqual(['https://a.example/']);
+  });
+
+  it('counts only the tabs that wait: one switched to since it was sent is in use', async () => {
+    const now = Date.now();
+    const a = openTab('https://a.example/');
+    const b = openTab('https://b.example/');
+    await noteActivated(b, 1);
+    expect(await watch([await entry(a, 'a', now - 10), await entry(b, 'b', now - 10)])).toBe(1);
+    expect((await watchedItem.getValue()).map((w) => w.tabId)).toEqual([a]);
   });
 
   it("doesn't put off the next check when more tabs start waiting", async () => {

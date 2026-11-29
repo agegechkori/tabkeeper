@@ -718,6 +718,7 @@ async fn run_once<F: Fetcher, L: Llm>(
     out: &Path,
 ) -> Result<pipeline::RunSummary> {
     let started = SystemTime::now();
+    let gate = NewerCopies { shared, fetcher };
     let options = pipeline::RunOptions {
         config,
         lang,
@@ -732,6 +733,7 @@ async fn run_once<F: Fetcher, L: Llm>(
             title: config.notes.title,
             tags: config.tags.style,
         }),
+        saving: Some(&gate),
     };
     let run = async {
         let summary = pipeline::process_pending(&mut *db, fetcher, llm, &options).await?;
@@ -743,54 +745,39 @@ async fn run_once<F: Fetcher, L: Llm>(
     }
     .await;
     // Under the HTTP side's lock, which `accept` holds from reading a page's
-    // status until its copy is kept and the page added. So a copy sent for a
-    // page this run archived is either kept before its stamp is compared
-    // here, and the page waits again, or after, when the page is archived
-    // and gets no copy. And no copy is forgotten between being kept and its
-    // page being added.
-    let http = lock(&shared.db);
-    // Also after a run an error stopped, which may have archived pages first.
-    let requeued = requeue_late_copies(&http, &shared.captures, fetcher.take_fetched());
-    if !matches!(requeued, Ok(0)) {
-        shared.arrived.notify_one();
-    }
-    // Only file names are compared, so it's quick enough for every run.
-    if let Err(err) = forget_captures(&http, &shared.captures, started) {
+    // status until its copy is kept and the page added, so no copy is
+    // forgotten between being kept and its page being added. Only file
+    // names are compared, so it's quick enough for every run.
+    if let Err(err) = forget_captures(&lock(&shared.db), &shared.captures, started) {
         eprintln!("warning: forgetting the browser's copies of archived pages: {err:#}");
     }
-    drop(http);
-    let summary = run?;
-    requeued?;
-    Ok(summary)
+    run
 }
 
-/// Makes the pages a run fetched from the web wait again if the browser
-/// sent their copy once their fetch was over (`CapturedFetcher::recording`
-/// has their copy's stamp from then: none, or one it couldn't read): they
-/// were archived, or failed, without the copy the browser was told the
-/// server has. The next run, which starts at once, reads the copy. A page
-/// that was archived keeps its result if that fails (`Db::requeue_page`).
-/// Returns how many wait again; if one couldn't, the others still do, and
-/// the error comes back.
-fn requeue_late_copies(db: &Db, captures: &Path, fetched: Vec<(String, fetch::CopyStamp)>) -> Result<usize> {
-    let mut again = 0;
-    let mut failed = None;
-    for (url, then) in fetched {
-        let now = fetch::copy_stamp(captures, &url);
-        if now.is_none() || now == then {
-            continue;
+/// Holds back saving a page whose copy the browser sent while the page was
+/// being archived, from the web or from an older copy: the page waits
+/// again, to be archived from the copy `accept` told the browser the server
+/// has, by the next run, which starts at once, or after a restart. Nothing
+/// of what was read before is saved, so the page isn't reported archived
+/// meanwhile. The copy is compared, and the page saved, under the HTTP
+/// side's lock, which `accept` holds from reading a page's status until its
+/// copy is kept: a copy is either kept before the comparison, and the page
+/// waits again, or after the page is saved, when the page is archived and
+/// gets no copy.
+struct NewerCopies<'a, F> {
+    shared: &'a Shared,
+    fetcher: &'a CapturedFetcher<F>,
+}
+
+impl<F: Fetcher> pipeline::SaveGate for NewerCopies<'_, F> {
+    fn save(&self, url: &str, save: &mut dyn FnMut() -> Result<()>) -> Result<bool> {
+        let _http = lock(&self.shared.db);
+        if self.fetcher.copy_changed(url) {
+            self.shared.arrived.notify_one();
+            return Ok(false);
         }
-        match db.requeue_page(&url) {
-            Ok(true) => again += 1,
-            Ok(false) => {}
-            Err(err) => {
-                failed.get_or_insert(err.context(format!("making {url} wait again for its copy")));
-            }
-        }
-    }
-    match failed {
-        Some(err) => Err(err),
-        None => Ok(again),
+        save()?;
+        Ok(true)
     }
 }
 
@@ -1313,6 +1300,7 @@ mod tests {
                 title: config.notes.title,
                 tags: config.tags.style,
             }),
+            saving: None,
         };
         pipeline::process_pending(&mut db, &fetcher, &Reader, &options)
             .await
@@ -1436,7 +1424,7 @@ mod tests {
         .await
         .unwrap()
         .stats;
-        assert_eq!(stats.failed, 1);
+        assert_eq!((stats.done, stats.failed), (0, 0), "it isn't saved as failed");
         assert_eq!(
             lock(&shared.db)
                 .page_status("https://a.example/")
@@ -1466,7 +1454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_page_archived_from_the_web_before_its_copy_came_is_archived_again_from_it() {
+    async fn a_copy_that_comes_while_the_model_works_on_the_page_from_the_web_is_the_one_archived() {
         let dir = tempfile::tempdir().unwrap();
         let shared = shared(dir.path(), 7343);
         send(&shared, vec![page("https://a.example/", None)]);
@@ -1486,73 +1474,54 @@ mod tests {
         .await
         .unwrap()
         .stats;
-        assert_eq!(stats.done, 1);
-        assert_eq!(
-            lock(&shared.db)
-                .page_status("https://a.example/")
-                .unwrap()
-                .as_deref(),
-            Some("pending"),
-            "it waits again, for its copy"
+        assert_eq!(stats.done, 0, "what the web gave isn't saved");
+        let state = page_state(
+            &lock(&shared.db),
+            &dir.path().join(render::NOTES_DIR),
+            "https://a.example/".into(),
+        )
+        .unwrap();
+        assert_eq!(state.state, "waiting", "nor reported archived");
+        assert!(
+            shared.arrived.notified().now_or_never().is_some(),
+            "the next run starts at once"
         );
-        assert!(shared.arrived.notified().now_or_never().is_some());
+        // A worker that starts afresh, as after a restart, finds the copy.
         assert_eq!(run(&shared, dir.path(), &Offline::default()).await.done, 1);
         assert!(note_for(dir.path(), "https://a.example/").contains("Sourdough"));
     }
 
     #[tokio::test]
-    async fn a_page_archived_again_from_a_late_copy_keeps_what_it_had_if_the_copy_fails() {
+    async fn a_newer_copy_that_comes_while_the_model_works_on_an_older_one_is_the_one_archived() {
         let dir = tempfile::tempdir().unwrap();
         let shared = shared(dir.path(), 7343);
-        send(&shared, vec![page("https://a.example/", None)]);
-        let mut db = Db::open(&dir.path().join("tabkeeper.db")).unwrap();
-        let online = Online;
-        let fetcher = CapturedFetcher::recording(&online, shared.captures.clone());
-        let config = Config::default();
-        let llm = ReaderOnceCopied { shared: &shared };
-        run_once(
+        send(
             &shared,
-            &mut db,
-            &fetcher,
-            &llm,
-            &config,
-            &LangMode::English,
-            dir.path(),
-        )
-        .await
-        .unwrap();
-        let note = note_for(dir.path(), "https://a.example/");
-        // The model refuses the copy.
+            vec![page(
+                "https://a.example/",
+                Some("<p>Please sign in to read on.</p>"),
+            )],
+        );
+        let mut db = Db::open(&dir.path().join("tabkeeper.db")).unwrap();
+        let offline = Offline::default();
+        let fetcher = CapturedFetcher::recording(&offline, shared.captures.clone());
+        let llm = ReaderOnceCopied { shared: &shared };
         let stats = run_once(
             &shared,
             &mut db,
             &fetcher,
-            &Refusing,
-            &config,
+            &llm,
+            &Config::default(),
             &LangMode::English,
             dir.path(),
         )
         .await
         .unwrap()
         .stats;
-        assert_eq!(stats.failed, 1);
-        let db = lock(&shared.db);
-        assert_eq!(
-            db.page_status("https://a.example/").unwrap().as_deref(),
-            Some("done")
-        );
-        assert_eq!(
-            note_for(dir.path(), "https://a.example/"),
-            note,
-            "its note stays as it was"
-        );
-        let state = page_state(
-            &db,
-            &dir.path().join(render::NOTES_DIR),
-            "https://a.example/".into(),
-        )
-        .unwrap();
-        assert_eq!(state.state, "archived");
+        assert_eq!(stats.done, 0, "the older copy isn't saved");
+        assert_eq!(run(&shared, dir.path(), &offline).await.done, 1);
+        assert!(note_for(dir.path(), "https://a.example/").contains("Sourdough"));
+        assert!(offline.0.borrow().is_empty(), "nothing was fetched");
     }
 
     /// Finds a short page at every URL.

@@ -89,6 +89,8 @@ enum Outcome {
     /// Saved as failed, and the run should stop: too many pages in a row
     /// failed at the model.
     FailedAndStop(&'static str, String, anyhow::Error),
+    /// Not saved: the page waits again, to be read anew (`SaveGate`).
+    Waits,
 }
 
 /// Limits how many pages are fetched from one domain at the same time.
@@ -129,6 +131,17 @@ pub struct RunOptions<'a> {
     /// Write each archived page's note as soon as the page is saved, not
     /// only when the notes are rendered after the run.
     pub notes: Option<NoteWriting<'a>>,
+    /// Each page's result is saved through this, if given.
+    pub saving: Option<&'a dyn SaveGate>,
+}
+
+/// Holds back saving a page that should be read again first: `tabkeeper
+/// serve`'s, when the browser sent a newer copy of the page while it was
+/// being archived.
+pub trait SaveGate {
+    /// Runs `save`, which saves what came of `url`'s page, unless the page
+    /// should wait again instead; says whether it ran.
+    fn save(&self, url: &str, save: &mut dyn FnMut() -> Result<()>) -> Result<bool>;
 }
 
 /// Where and how a page's note is written as soon as the page is saved
@@ -167,6 +180,7 @@ pub async fn process_pending<F: Fetcher, L: Llm>(
         budget,
         progress_to_stderr,
         notes,
+        saving,
     } = *options;
     let mut stats = Stats::default();
     let mut pending = db.pending_pages()?;
@@ -187,6 +201,7 @@ pub async fn process_pending<F: Fetcher, L: Llm>(
         config,
         lang,
         notes,
+        saving,
         domains: DomainLimiter {
             per_domain: config.run.per_domain,
             semaphores: RefCell::default(),
@@ -263,6 +278,10 @@ pub async fn process_pending<F: Fetcher, L: Llm>(
                         fatal.borrow_mut().get_or_insert((page.url.clone(), err));
                         return ready(());
                     }
+                    Outcome::Waits => format!(
+                        "again        {}: the browser sent a newer copy meanwhile",
+                        page.url
+                    ),
                 };
                 progress.line(&line);
                 progress.advance(format!(
@@ -303,6 +322,7 @@ struct Run<'r, F, L> {
     config: &'r Config,
     lang: &'r LangMode,
     notes: Option<NoteWriting<'r>>,
+    saving: Option<&'r dyn SaveGate>,
     domains: DomainLimiter,
     /// Pages in a row that failed at the model.
     model_failures: Cell<usize>,
@@ -380,6 +400,15 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
         }
     }
 
+    /// Saves what came of a page with `save`, through the run's `SaveGate`
+    /// if it has one. False: the page waits again, and nothing was saved.
+    fn save(&self, url: &str, mut save: impl FnMut() -> Result<()>) -> Result<bool> {
+        match self.saving {
+            Some(gate) => gate.save(url, &mut save),
+            None => save().map(|()| true),
+        }
+    }
+
     /// `Err` is only for problems that affect every page.
     async fn try_process(&self, page: &PendingPage) -> Result<Outcome> {
         let fetched = {
@@ -392,13 +421,21 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
         };
         let fetched = match fetched {
             Ok(fetched) => fetched,
-            Err(err) if err.kind.is_unreachable() => {
-                self.save_stub(page, Stub::Unreachable, err.kind.as_str(), &err.message, None)?;
-                return Ok(Outcome::Unreachable(err.kind.as_str(), err.message));
-            }
             Err(err) => {
-                self.save_stub(page, Stub::Failed, err.kind.as_str(), &err.message, None)?;
-                return Ok(Outcome::Failed(err.kind.as_str(), err.message));
+                let unreachable = err.kind.is_unreachable();
+                let stub = if unreachable {
+                    Stub::Unreachable
+                } else {
+                    Stub::Failed
+                };
+                if !self.save_stub(page, stub, err.kind.as_str(), &err.message, None)? {
+                    return Ok(Outcome::Waits);
+                }
+                return Ok(if unreachable {
+                    Outcome::Unreachable(err.kind.as_str(), err.message)
+                } else {
+                    Outcome::Failed(err.kind.as_str(), err.message)
+                });
             }
         };
 
@@ -453,13 +490,15 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
                     return Err(err.context("LLM request failed"));
                 };
                 let message = format!("{err:#}");
-                self.save_stub(
+                if !self.save_stub(
                     page,
                     Stub::Failed,
                     rejected.kind,
                     &message,
                     html_page_title.as_deref(),
-                )?;
+                )? {
+                    return Ok(Outcome::Waits);
+                }
                 let streak = self.model_failures.get() + 1;
                 self.model_failures.set(streak);
                 if streak >= MODEL_FAILURE_STREAK {
@@ -478,26 +517,31 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
         // Resolving and saving happen without an await in between, so two
         // pages can't create the same tag twice.
         let title = summary.title.trim();
-        let mut db = self.db.borrow_mut();
-        let page_tags = if at_import {
-            resolve_tags(&db, &summary, &self.config.tags)?
-        } else {
-            Vec::new()
-        };
         let language = summary.language.trim().to_ascii_lowercase();
-        let result = PageResult {
-            title,
-            summary: summary.summary.trim(),
-            lang: (!language.is_empty()).then_some(language.as_str()),
-            tags: &page_tags,
-            page_title: page_title.as_deref(),
-        };
-        if at_import {
-            db.save_result(page.id, &result)
-        } else {
-            db.save_untagged_result(page.id, &result)
+        let mut db = self.db.borrow_mut();
+        let saved = self.save(&page.url, || {
+            let page_tags = if at_import {
+                resolve_tags(&db, &summary, &self.config.tags)?
+            } else {
+                Vec::new()
+            };
+            let result = PageResult {
+                title,
+                summary: summary.summary.trim(),
+                lang: (!language.is_empty()).then_some(language.as_str()),
+                tags: &page_tags,
+                page_title: page_title.as_deref(),
+            };
+            if at_import {
+                db.save_result(page.id, &result)
+            } else {
+                db.save_untagged_result(page.id, &result)
+            }
+            .context("saving result")
+        })?;
+        if !saved {
+            return Ok(Outcome::Waits);
         }
-        .context("saving result")?;
         // The page is archived: its note follows now, if wanted. A note that
         // can't be written yet is written with the others after the run.
         if let Some(notes) = self.notes
@@ -510,7 +554,7 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
 
     /// Saves a stub note for a page without a summary, so every tab still
     /// shows up in the archive: a title, a sentence saying why, and a
-    /// reserved status tag.
+    /// reserved status tag. False if the page waits again instead (`save`).
     /// `html_title` is the page's own `<title>`, when the page loaded.
     fn save_stub(
         &self,
@@ -519,12 +563,7 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
         kind: &str,
         message: &str,
         html_title: Option<&str>,
-    ) -> Result<()> {
-        // A page archived before, tried again with a newer copy: it keeps
-        // what it had rather than become a stub.
-        if page.refresh {
-            return self.db.borrow().restore_done(page.id);
-        }
+    ) -> Result<bool> {
         let (tag_name, tag_description, not_what) = match stub {
             Stub::Unreachable => (UNREACHABLE_TAG, "Pages that could not be loaded", "loaded"),
             Stub::Failed => (
@@ -553,23 +592,24 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
             format!("This page could not be {not_what} ({message}), so there is no summary. {title_note}");
 
         let mut db = self.db.borrow_mut();
-        let tag = match db.find_tag(tag_name)? {
-            Some((id, _)) => id,
-            None => db.create_tag(tag_name, Some(tag_description))?,
-        };
-        let tags = [(tag_name.to_string(), tag)];
-        let result = PageResult {
-            title: &title,
-            summary: &summary,
-            lang: None,
-            tags: &tags,
-            page_title: saved.or(html_title),
-        };
-        match stub {
-            Stub::Unreachable => db.save_unreachable(page.id, &result, kind, message)?,
-            Stub::Failed => db.save_failed(page.id, &result, kind, message)?,
-        }
-        Ok(())
+        self.save(&page.url, || {
+            let tag = match db.find_tag(tag_name)? {
+                Some((id, _)) => id,
+                None => db.create_tag(tag_name, Some(tag_description))?,
+            };
+            let tags = [(tag_name.to_string(), tag)];
+            let result = PageResult {
+                title: &title,
+                summary: &summary,
+                lang: None,
+                tags: &tags,
+                page_title: saved.or(html_title),
+            };
+            match stub {
+                Stub::Unreachable => db.save_unreachable(page.id, &result, kind, message),
+                Stub::Failed => db.save_failed(page.id, &result, kind, message),
+            }
+        })
     }
 }
 
@@ -867,6 +907,7 @@ mod tests {
                 budget: Budget::default(),
                 progress_to_stderr: false,
                 notes: None,
+                saving: None,
             },
         )
         .await
@@ -911,6 +952,7 @@ mod tests {
             budget: Budget::default(),
             progress_to_stderr: false,
             notes: None,
+            saving: None,
         };
         let stats = process_pending(&mut db, &FakeFetcher, &import, &options)
             .await
@@ -988,6 +1030,7 @@ mod tests {
             budget: Budget::default(),
             progress_to_stderr: false,
             notes: None,
+            saving: None,
         };
         process_pending(&mut db, &FakeFetcher, &FakeLlm::new(replies), &options)
             .await
@@ -1362,6 +1405,7 @@ mod tests {
                 budget: Budget::default(),
                 progress_to_stderr: false,
                 notes: None,
+                saving: None,
             },
         )
         .await
@@ -1409,6 +1453,7 @@ mod tests {
                 budget: Budget::default(),
                 progress_to_stderr: false,
                 notes: None,
+                saving: None,
             },
         )
         .await
@@ -1541,6 +1586,7 @@ mod tests {
             budget,
             progress_to_stderr: false,
             notes: None,
+            saving: None,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await
@@ -1583,6 +1629,7 @@ mod tests {
             },
             progress_to_stderr: false,
             notes: None,
+            saving: None,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await
@@ -1623,6 +1670,7 @@ mod tests {
             },
             progress_to_stderr: false,
             notes: None,
+            saving: None,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await
@@ -1653,6 +1701,7 @@ mod tests {
             },
             progress_to_stderr: false,
             notes: None,
+            saving: None,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await
