@@ -125,10 +125,21 @@ group('describe', () => {
     expect(describe(emptyReceived(), 0, 0)).toBe('No tabs to send.');
   });
 
+  it('says which pages get a summary only', () => {
+    expect(describe(received({ added: 2, waiting: 1, known: 1, tags_later: true }), 0, 4)).toBe(
+      'Sent 4 tabs: 2 new, 1 already waiting, 1 already archived. 3 pages get a summary only; `tabkeeper revise-tags` tags them.',
+    );
+    expect(describe(received({ added: 1, tags_later: true }), 0, 1)).toBe(
+      'Sent 1 tab: 1 new. 1 page gets a summary only; `tabkeeper revise-tags` tags it.',
+    );
+    expect(describe(received({ known: 2, tags_later: true }), 0, 2)).toBe('Sent 2 tabs: 2 already archived.');
+  });
+
   it('adds answers up', () => {
     expect(addReceived(received({ added: 1, invalid: ['a'] }), received({ added: 2, invalid: ['b'] }))).toEqual(
       received({ added: 3, invalid: ['a', 'b'] }),
     );
+    expect(addReceived(received({ tags_later: true }), received({})).tags_later).toBe(true);
   });
 });
 
@@ -141,8 +152,16 @@ it('only web pages can be archived', () => {
 });
 
 it('the background only acts on its own message', () => {
-  expect(isSendTabs({ type: 'tabkeeper:send', tabIds: [1, 2] })).toBe(true);
-  for (const message of [null, 'send', { type: 'tabkeeper:send' }, { type: 'other', tabIds: [] }, { type: 'tabkeeper:send', tabIds: ['1'] }]) {
+  expect(isSendTabs({ type: 'tabkeeper:send', tabIds: [1, 2], tagsLater: false })).toBe(true);
+  expect(isSendTabs({ type: 'tabkeeper:send', tabIds: [1], tagsLater: true })).toBe(true);
+  for (const message of [
+    null,
+    'send',
+    { type: 'tabkeeper:send', tagsLater: false },
+    { type: 'other', tabIds: [], tagsLater: false },
+    { type: 'tabkeeper:send', tabIds: ['1'], tagsLater: false },
+    { type: 'tabkeeper:send', tabIds: [1] },
+  ]) {
     expect(isSendTabs(message)).toBe(false);
   }
 });

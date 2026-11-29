@@ -80,7 +80,7 @@ export function batches(pages: SentPage[], maxChars = MAX_BATCH_CHARS, maxPages 
 }
 
 export function emptyReceived(): Received {
-  return { added: 0, retried: 0, waiting: 0, known: 0, duplicates: 0, filtered: 0, not_web: 0, invalid: [] };
+  return { added: 0, retried: 0, waiting: 0, known: 0, duplicates: 0, filtered: 0, not_web: 0, invalid: [], tags_later: false };
 }
 
 export function addReceived(a: Received, b: Received): Received {
@@ -93,6 +93,7 @@ export function addReceived(a: Received, b: Received): Received {
     filtered: a.filtered + b.filtered,
     not_web: a.not_web + b.not_web,
     invalid: [...a.invalid, ...b.invalid],
+    tags_later: a.tags_later || b.tags_later,
   };
 }
 
@@ -131,5 +132,10 @@ export function describe(received: Received, notWeb: number, sent: number): stri
     received.invalid.length && `${received.invalid.length} invalid`,
   ].filter(Boolean);
   const others = notWeb > 0 ? ` ${count(notWeb, "tab isn't a web page", "tabs aren't web pages")}.` : '';
-  return `Sent ${count(sent, 'tab', 'tabs')}: ${parts.join(', ')}.${others}`;
+  const queued = received.added + received.retried + received.waiting;
+  const later =
+    received.tags_later && queued > 0
+      ? ` ${count(queued, 'page gets', 'pages get')} a summary only; \`tabkeeper revise-tags\` tags ${queued === 1 ? 'it' : 'them'}.`
+      : '';
+  return `Sent ${count(sent, 'tab', 'tabs')}: ${parts.join(', ')}.${others}${later}`;
 }

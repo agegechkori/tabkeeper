@@ -410,13 +410,18 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
             .filter(|info| info.is_reliable())
             .map(|info| info.lang().eng_name());
 
+        // A page can leave its tags for later even when the run tags pages:
+        // the browser extension asks for that page by page. Read now, not
+        // when the run listed the waiting pages: a request can change it
+        // until the page's summary is asked for.
+        let at_import = self.config.tags.at_import && !self.db.borrow().tags_later(page.id)?;
         let request = SummaryRequest {
             url: &page.url,
             title,
             text: &extracted.text,
             lang: self.lang,
             detected_lang,
-            tags: self.config.tags.at_import.then_some(&self.config.tags),
+            tags: at_import.then_some(&self.config.tags),
         };
         self.model_pages.set(self.model_pages.get() + 1);
         let started = std::time::Instant::now();
@@ -459,7 +464,6 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
         // pages can't create the same tag twice.
         let title = summary.title.trim();
         let mut db = self.db.borrow_mut();
-        let at_import = self.config.tags.at_import;
         let page_tags = if at_import {
             resolve_tags(&db, &summary, &self.config.tags)?
         } else {

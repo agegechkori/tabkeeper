@@ -127,8 +127,10 @@ enum Command {
         /// Skip URLs matching this rule, e.g. domain:mail.google.com. Can be repeated.
         #[arg(long, value_name = "RULE")]
         deny: Vec<String>,
-        /// Summaries now, tags later: archive titles and summaries only, and
-        /// leave the tags to `tabkeeper revise-tags`. Overrides tags.at_import.
+        /// Summaries now, tags later, for every page: archive titles and
+        /// summaries only, and leave the tags to `tabkeeper revise-tags`.
+        /// Without it, and with tags.at_import on (the default), the
+        /// extension chooses for each send. Overrides tags.at_import.
         #[arg(long)]
         tags_later: bool,
     },
@@ -278,9 +280,16 @@ async fn run(cli: Cli) -> Result<()> {
                 ));
             }
 
-            let fetcher = fetch::CachedFetcher::new(
-                fetch::HttpFetcher::new(&config.fetch)?,
-                std::env::var_os(fetch::PAGE_CACHE_VAR).map(Into::into),
+            // Pages the browser extension sent, still waiting, are read from
+            // the copy the browser sent, as `serve` reads them: a page behind
+            // a login fetched here would be its login page.
+            let captures = cli.out.join(server::CAPTURES_DIR);
+            let fetcher = fetch::CapturedFetcher::new(
+                fetch::CachedFetcher::new(
+                    fetch::HttpFetcher::new(&config.fetch)?,
+                    std::env::var_os(fetch::PAGE_CACHE_VAR).map(Into::into),
+                ),
+                captures.clone(),
             );
             let llm = llm::OpenAiCompatible::new(&config.llm)?;
             say(&format!(
@@ -329,7 +338,13 @@ async fn run(cli: Cli) -> Result<()> {
                 budget,
                 progress_to_stderr: json,
             };
+            let pages_started = std::time::SystemTime::now();
             let result = pipeline::process_pending(&mut db, &fetcher, &llm, &options).await;
+            if let Err(err) = server::forget_captures(&db, &captures, pages_started) {
+                say(&format!(
+                    "Warning: couldn't delete the browser's copies of archived pages: {err:#}"
+                ));
+            }
 
             // Render and report whatever was finished, even if the run stopped early.
             render::render_all(&db, &cli.out, config.notes.title, config.tags.style)?;

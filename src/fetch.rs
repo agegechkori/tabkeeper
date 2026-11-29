@@ -150,7 +150,7 @@ pub const PAGE_CACHE_VAR: &str = "TABKEEPER_PAGE_CACHE";
 
 /// The file that keeps `url`'s page in a folder of pages: the page cache, or
 /// the pages the browser extension sent (see `server`).
-fn saved_path(dir: &Path, url: &str) -> PathBuf {
+pub(crate) fn saved_path(dir: &Path, url: &str) -> PathBuf {
     // FNV-1a: the same file name for a URL on every build.
     let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)

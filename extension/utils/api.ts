@@ -17,6 +17,8 @@ export interface Received {
   filtered: number;
   not_web: number;
   invalid: string[];
+  /** The waiting pages get summaries only; `tabkeeper revise-tags` tags them later. */
+  tags_later: boolean;
 }
 
 /** The archive, as `GET /api/status` reports it. */
@@ -26,6 +28,14 @@ export interface Status {
   done: number;
   failed: number;
   unreachable: number;
+  /** Archived pages waiting for `tabkeeper revise-tags` to tag them. */
+  waiting_for_tags?: number;
+  /**
+   * Whether pages are tagged as they're archived, unless a send asks for summaries only. False: the
+   * server leaves every page's tags for later (`serve --tags-later`). Missing: an older tabkeeper,
+   * which tags every page.
+   */
+  tags_at_import?: boolean;
   working: boolean;
   error: string | null;
 }
@@ -69,11 +79,14 @@ export async function getStatus(settings: Settings): Promise<Status> {
   return (await request(settings, '/api/status')).json() as Promise<Status>;
 }
 
-export async function postPages(settings: Settings, pages: SentPage[]): Promise<Received> {
+/** Sends pages to archive; with `tagsLater`, for summaries only, their tags coming later. */
+export async function postPages(settings: Settings, pages: SentPage[], tagsLater = false): Promise<Received> {
   const response = await request(settings, '/api/pages', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pages }),
+    body: JSON.stringify({ pages, tags_later: tagsLater }),
   });
-  return response.json() as Promise<Received>;
+  const received = (await response.json()) as Received;
+  // An older tabkeeper doesn't say: it tagged the pages.
+  return { ...received, tags_later: received.tags_later === true };
 }
