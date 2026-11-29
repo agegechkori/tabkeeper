@@ -1,13 +1,15 @@
 import { describe as group, expect, it } from 'vitest';
-import type { Received, SentPage } from '@/utils/api';
-import { isSendTabs } from '@/utils/messages';
+import type { PageOutcome, Received, SentPage } from '@/utils/api';
+import { isReopenTabs, isSendTabs } from '@/utils/messages';
 import {
   MAX_HTML_CHARS,
   addReceived,
   batches,
   describe,
+  describeClosing,
   emptyReceived,
   isWebPage,
+  planClosing,
   readTabs,
   sendPages,
   type TabInfo,
@@ -59,7 +61,7 @@ group('readTabs', () => {
   });
 
   it('reads nothing from no tabs', async () => {
-    expect(await readTabs([], async () => 'never')).toEqual({ pages: [], notWeb: 0 });
+    expect(await readTabs([], async () => 'never')).toEqual({ pages: [], tabs: [], notWeb: 0 });
   });
 });
 
@@ -152,16 +154,152 @@ it('only web pages can be archived', () => {
 });
 
 it('the background only acts on its own message', () => {
-  expect(isSendTabs({ type: 'tabkeeper:send', tabIds: [1, 2], tagsLater: false })).toBe(true);
-  expect(isSendTabs({ type: 'tabkeeper:send', tabIds: [1], tagsLater: true })).toBe(true);
+  expect(isSendTabs({ type: 'tabkeeper:send', tabIds: [1, 2], tagsLater: false, close: 'never' })).toBe(true);
+  expect(isSendTabs({ type: 'tabkeeper:send', tabIds: [1], tagsLater: true, close: 'archived' })).toBe(true);
   for (const message of [
     null,
     'send',
-    { type: 'tabkeeper:send', tagsLater: false },
-    { type: 'other', tabIds: [], tagsLater: false },
-    { type: 'tabkeeper:send', tabIds: ['1'], tagsLater: false },
-    { type: 'tabkeeper:send', tabIds: [1] },
+    { type: 'tabkeeper:send', tagsLater: false, close: 'never' },
+    { type: 'other', tabIds: [], tagsLater: false, close: 'never' },
+    { type: 'tabkeeper:send', tabIds: ['1'], tagsLater: false, close: 'never' },
+    { type: 'tabkeeper:send', tabIds: [1], close: 'never' },
+    { type: 'tabkeeper:send', tabIds: [1], tagsLater: false },
+    { type: 'tabkeeper:send', tabIds: [1], tagsLater: false, close: 'soon' },
   ]) {
     expect(isSendTabs(message)).toBe(false);
   }
+  expect(isReopenTabs({ type: 'tabkeeper:reopen' })).toBe(true);
+  expect(isReopenTabs({ type: 'tabkeeper:send' })).toBe(false);
+});
+
+group('planClosing', () => {
+  const tab = (id: number, url: string, pinned = false): TabInfo => ({ id, url, pinned });
+  const page = (outcome: string, key: string | null, kept: boolean, same_as?: number): PageOutcome => ({
+    outcome,
+    key,
+    kept,
+    ...(same_as !== undefined ? { same_as } : {}),
+  });
+  const tabs = [
+    tab(1, 'https://a.example/'),
+    tab(2, 'https://b.example/'),
+    tab(3, 'https://c.example/'),
+    tab(4, 'https://d.example/', true),
+    tab(5, 'https://e.example/'),
+    tab(6, 'https://f.example/'),
+    tab(7, 'https://c.example/#again'),
+    tab(8, 'https://a.example/'),
+  ];
+  const pages = [
+    page('added', 'https://a.example/', true), // sent with its copy
+    page('added', 'https://b.example/', false), // to be fetched
+    page('archived', 'https://c.example/', false), // archived before
+    page('waiting', 'https://d.example/', true), // pinned
+    page('filtered', null, false),
+    page('failed_before', 'https://f.example/', false),
+    page('duplicate', 'https://c.example/', false, 2), // another tab of c
+    page('duplicate', 'https://a.example/', true, 0), // another tab of a
+  ];
+  const ids = (list: TabInfo[]) => list.map((t) => t.id);
+
+  it('closes nothing when told never, or without the answer tab by tab', () => {
+    const nothing = { now: [], later: [], archived: 0, fetched: 0, views: 0 };
+    expect(planClosing(tabs, pages, 'never', true)).toEqual(nothing);
+    expect(planClosing(tabs, undefined, 'kept', true)).toEqual(nothing);
+    expect(planClosing(tabs, pages.slice(1), 'kept', true)).toEqual(nothing);
+  });
+
+  it('closes the tabs the server has, at once, and says why the others stay', () => {
+    const plan = planClosing(tabs, pages, 'kept', false);
+    expect(ids(plan.now)).toEqual([1, 8]);
+    expect([plan.later, plan.archived, plan.fetched]).toEqual([[], 2, 1]);
+    expect(ids(planClosing(tabs, pages, 'kept', true).now)).toEqual([1, 4, 8]);
+  });
+
+  it('waits for pages to be archived', () => {
+    const plan = planClosing(tabs, pages, 'archived', false);
+    expect(plan.now).toEqual([]);
+    expect(plan.later.map(({ tab, key }) => [tab.id, key])).toEqual([
+      [1, 'https://a.example/'],
+      [2, 'https://b.example/'],
+      [8, 'https://a.example/'],
+    ]);
+    expect(plan.archived).toBe(2);
+    expect(planClosing(tabs, pages, 'archived', true).later.map(({ tab }) => tab.id)).toEqual([1, 2, 4, 8]);
+  });
+
+  it('leaves every tab of a page archived before open', () => {
+    // c's two tabs: the second, a repeat, goes with the first.
+    for (const close of ['kept', 'archived'] as const) {
+      const plan = planClosing(tabs, pages, close, false);
+      expect([...ids(plan.now), ...plan.later.map(({ tab }) => tab.id)]).not.toContain(7);
+    }
+  });
+
+  it('says what closing did', () => {
+    const none = { closed: 0, later: 0, archived: 0, fetched: 0, views: 0 };
+    expect(describeClosing({ ...none, closed: 2 }, true)).toBe(' Closed 2 tabs.');
+    expect(describeClosing({ ...none, closed: 1, later: 3 }, true)).toBe(' Closed 1 tab. 3 tabs close once archived.');
+    expect(describeClosing({ ...none, archived: 2 }, true)).toBe(
+      ' 2 tabs stay open: their pages were archived before, and the archive keeps that copy.',
+    );
+    expect(describeClosing({ ...none, fetched: 1 }, true)).toBe(
+      " 1 tab stays open: the browser couldn't give its page, so tabkeeper fetches it itself.",
+    );
+    expect(describeClosing({ ...none, views: 2 }, true)).toBe(
+      ' 2 tabs stay open: tabs of one page whose addresses differ after # can show different things, and the archive keeps one copy of a page.',
+    );
+    expect(describeClosing(none, true)).toBe('');
+    expect(describeClosing(none, false)).toMatch(/update it to close tabs/);
+  });
+
+  it('never closes a private tab, nor says it will', () => {
+    const two = [tab(1, 'https://a.example/'), { ...tab(2, 'https://b.example/'), incognito: true }];
+    const answers = [page('added', 'https://a.example/', true), page('added', 'https://b.example/', true)];
+    expect(ids(planClosing(two, answers, 'kept', false).now)).toEqual([1]);
+    expect(planClosing(two, answers, 'archived', false).later.map((l) => l.tab.id)).toEqual([1]);
+  });
+
+  it('closes a tab the server fetches if another tab of its page gave the copy, in any batch', () => {
+    const two = [tab(1, 'https://a.example/'), tab(2, 'https://a.example/')];
+    // As answered for two requests: the first tab's page before its copy came.
+    const answers = [page('added', 'https://a.example/', false), page('waiting', 'https://a.example/', true)];
+    expect(ids(planClosing(two, answers, 'kept', false).now)).toEqual([1, 2]);
+  });
+
+  it('leaves tabs of one page open if their addresses differ after #, as they can show different things', () => {
+    const mail = [
+      tab(1, 'https://mail.example/u/0/#inbox'),
+      tab(2, 'https://mail.example/u/0/#inbox/a-message'),
+      tab(3, 'https://b.example/'),
+    ];
+    const answers = [
+      page('added', 'https://mail.example/u/0', true),
+      page('duplicate', 'https://mail.example/u/0', true, 0),
+      page('added', 'https://b.example/', true),
+    ];
+    for (const close of ['kept', 'archived'] as const) {
+      const plan = planClosing(mail, answers, close, false);
+      expect([...ids(plan.now), ...plan.later.map(({ tab }) => tab.id)]).toEqual([3]);
+      expect(plan.views).toBe(2);
+    }
+  });
+
+  it('closes a tab whose page this send queued, though a later request found it archived', () => {
+    const two = [tab(1, 'https://a.example/'), tab(2, 'https://a.example/')];
+    const answers = [page('added', 'https://a.example/', true), page('archived', 'https://a.example/', false)];
+    expect(ids(planClosing(two, answers, 'kept', false).now)).toEqual([1, 2]);
+    expect(planClosing(two, answers, 'archived', false).later.map(({ tab }) => tab.id)).toEqual([1, 2]);
+    const before = [page('archived', 'https://a.example/', false), page('archived', 'https://a.example/', false)];
+    expect(planClosing(two, before, 'kept', false).archived).toBe(2);
+  });
+
+  it('keeps answers tab by tab only if every batch gave them, with repeats pointing across batches', () => {
+    const one = { ...emptyReceived(), pages: [page('added', 'https://a.example/', true)] };
+    const two = { ...emptyReceived(), pages: [page('added', 'https://b.example/', true), page('duplicate', 'https://b.example/', true, 0)] };
+    const both = addReceived(one, two).pages!;
+    expect(both).toHaveLength(3);
+    expect(both[2]!.same_as).toBe(1);
+    expect(addReceived(one, { ...emptyReceived(), pages: undefined }).pages).toBeUndefined();
+  });
 });

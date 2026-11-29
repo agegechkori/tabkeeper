@@ -126,6 +126,18 @@ pub struct RunOptions<'a> {
     pub budget: Budget,
     /// Print progress to stderr, keeping stdout for a JSON report.
     pub progress_to_stderr: bool,
+    /// Write each archived page's note as soon as the page is saved, not
+    /// only when the notes are rendered after the run.
+    pub notes: Option<NoteWriting<'a>>,
+}
+
+/// Where and how a page's note is written as soon as the page is saved
+/// (`tabkeeper serve`, so a browser tab can close once its note is there).
+#[derive(Clone, Copy)]
+pub struct NoteWriting<'a> {
+    pub out: &'a std::path::Path,
+    pub title: crate::config::TitleStyle,
+    pub tags: crate::config::TagStyle,
 }
 
 #[cfg(test)]
@@ -154,6 +166,7 @@ pub async fn process_pending<F: Fetcher, L: Llm>(
         limit,
         budget,
         progress_to_stderr,
+        notes,
     } = *options;
     let mut stats = Stats::default();
     let mut pending = db.pending_pages()?;
@@ -173,6 +186,7 @@ pub async fn process_pending<F: Fetcher, L: Llm>(
         llm,
         config,
         lang,
+        notes,
         domains: DomainLimiter {
             per_domain: config.run.per_domain,
             semaphores: RefCell::default(),
@@ -288,6 +302,7 @@ struct Run<'r, F, L> {
     llm: &'r L,
     config: &'r Config,
     lang: &'r LangMode,
+    notes: Option<NoteWriting<'r>>,
     domains: DomainLimiter,
     /// Pages in a row that failed at the model.
     model_failures: Cell<usize>,
@@ -483,6 +498,13 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
             db.save_untagged_result(page.id, &result)
         }
         .context("saving result")?;
+        // The page is archived: its note follows now, if wanted. A note that
+        // can't be written yet is written with the others after the run.
+        if let Some(notes) = self.notes
+            && let Err(err) = crate::render::render_note(&db, notes.out, page.id, notes.title, notes.tags)
+        {
+            eprintln!("warning: writing the note of {}: {err:#}", page.url);
+        }
         Ok(Outcome::Done(title.to_string()))
     }
 
@@ -498,6 +520,11 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
         message: &str,
         html_title: Option<&str>,
     ) -> Result<()> {
+        // A page archived before, tried again with a newer copy: it keeps
+        // what it had rather than become a stub.
+        if page.refresh {
+            return self.db.borrow().restore_done(page.id);
+        }
         let (tag_name, tag_description, not_what) = match stub {
             Stub::Unreachable => (UNREACHABLE_TAG, "Pages that could not be loaded", "loaded"),
             Stub::Failed => (
@@ -839,6 +866,7 @@ mod tests {
                 limit: None,
                 budget: Budget::default(),
                 progress_to_stderr: false,
+                notes: None,
             },
         )
         .await
@@ -882,6 +910,7 @@ mod tests {
             limit: None,
             budget: Budget::default(),
             progress_to_stderr: false,
+            notes: None,
         };
         let stats = process_pending(&mut db, &FakeFetcher, &import, &options)
             .await
@@ -958,6 +987,7 @@ mod tests {
             limit: None,
             budget: Budget::default(),
             progress_to_stderr: false,
+            notes: None,
         };
         process_pending(&mut db, &FakeFetcher, &FakeLlm::new(replies), &options)
             .await
@@ -1331,6 +1361,7 @@ mod tests {
                 limit: None,
                 budget: Budget::default(),
                 progress_to_stderr: false,
+                notes: None,
             },
         )
         .await
@@ -1377,6 +1408,7 @@ mod tests {
                 limit: None,
                 budget: Budget::default(),
                 progress_to_stderr: false,
+                notes: None,
             },
         )
         .await
@@ -1508,6 +1540,7 @@ mod tests {
             limit: None,
             budget,
             progress_to_stderr: false,
+            notes: None,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await
@@ -1549,6 +1582,7 @@ mod tests {
                 max_cost: None,
             },
             progress_to_stderr: false,
+            notes: None,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await
@@ -1588,6 +1622,7 @@ mod tests {
                 max_cost: None,
             },
             progress_to_stderr: false,
+            notes: None,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await
@@ -1617,6 +1652,7 @@ mod tests {
                 max_cost: Some(1.5),
             },
             progress_to_stderr: false,
+            notes: None,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await

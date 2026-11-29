@@ -152,11 +152,23 @@ pub struct Db {
     version: i32,
 }
 
+/// A page's status, and its note: its file name, if it has one, and when
+/// the page was last saved (RFC 3339).
+#[derive(Debug, Clone)]
+pub struct PageNote {
+    pub status: String,
+    pub note_file: Option<String>,
+    pub saved: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingPage {
     pub id: i64,
     pub url: String,
     pub browser_title: Option<String>,
+    /// A done page archived anew (`requeue_page`): if that fails, it keeps
+    /// its result rather than becoming a stub.
+    pub refresh: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -426,14 +438,16 @@ impl Db {
     }
 
     pub fn pending_pages(&self) -> Result<Vec<PendingPage>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, url, browser_title FROM pages WHERE status = 'pending' ORDER BY id")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, browser_title, ifnull(error_kind = 'refresh', 0) FROM pages
+                 WHERE status = 'pending' ORDER BY id",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok(PendingPage {
                 id: r.get(0)?,
                 url: r.get(1)?,
                 browser_title: r.get(2)?,
+                refresh: r.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -687,10 +701,27 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// One page's links of `tag_links`.
+    pub fn tag_links_of(&self, page_id: i64) -> Result<Vec<(i64, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT page_id, resolved_tag_id FROM page_tags WHERE page_id = ?1")?;
+        let rows = stmt.query_map([page_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Pages that get a note: done ones, and the unreachable and failed ones,
     /// which get stub notes.
     pub fn note_pages(&self) -> Result<Vec<DonePage>> {
         self.pages_where("status != 'pending'")
+    }
+
+    /// One page with a note (`note_pages`), if it's one.
+    pub fn note_page(&self, page_id: i64) -> Result<Option<DonePage>> {
+        Ok(self
+            .pages_where(&format!("status != 'pending' AND id = {page_id}"))?
+            .into_iter()
+            .next())
     }
 
     fn pages_where(&self, condition: &str) -> Result<Vec<DonePage>> {
@@ -730,6 +761,49 @@ impl Db {
         Ok(self
             .conn
             .query_row("SELECT status FROM pages WHERE url = ?1", [url], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Makes a processed page wait again, to be archived anew: done, failed
+    /// or unreachable. A done page waits as a refresh (`error_kind`
+    /// 'refresh', `PendingPage::refresh`): it keeps its result, which it gets
+    /// back if archiving it anew fails (`restore_done`). Returns whether it
+    /// was one.
+    pub fn requeue_page(&self, url: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE pages SET status = 'pending', error = NULL,
+                              error_kind = CASE WHEN status = 'done' THEN 'refresh' END
+             WHERE url = ?1 AND status IN ('done', 'failed', 'unreachable')",
+            [url],
+        )? == 1)
+    }
+
+    /// A refresh that failed (`requeue_page`): the page is done again, with
+    /// the result it kept.
+    pub fn restore_done(&self, page_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pages SET status = 'done', error = NULL, error_kind = NULL
+             WHERE id = ?1 AND status = 'pending' AND error_kind = 'refresh'",
+            [page_id],
+        )?;
+        Ok(())
+    }
+
+    /// A page's status, its note's file name and when it was last saved.
+    pub fn page_status_and_note(&self, url: &str) -> Result<Option<PageNote>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT status, note_file, processed_at FROM pages WHERE url = ?1",
+                [url],
+                |r| {
+                    Ok(PageNote {
+                        status: r.get(0)?,
+                        note_file: r.get(1)?,
+                        saved: r.get(2)?,
+                    })
+                },
+            )
             .optional()?)
     }
 

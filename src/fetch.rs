@@ -231,20 +231,66 @@ impl<F: Fetcher> Fetcher for CachedFetcher<F> {
 pub struct CapturedFetcher<F> {
     inner: F,
     dir: PathBuf,
+    /// The pages fetched from the web instead, when `recording`, with their
+    /// copy's file as it was when the fetch ended (`copy_stamp`): none, or
+    /// one that couldn't be read. A different stamp later is a copy sent
+    /// since.
+    fetched: Option<std::cell::RefCell<Vec<(String, CopyStamp)>>>,
+}
+
+/// A kept copy's file as it is: when it was written and its size, or `None`
+/// if there's none.
+pub type CopyStamp = Option<(std::time::SystemTime, u64)>;
+
+/// The stamp of the copy kept in `dir` for `url`.
+pub fn copy_stamp(dir: &Path, url: &str) -> CopyStamp {
+    let meta = std::fs::metadata(saved_path(dir, url)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 impl<F: Fetcher> CapturedFetcher<F> {
     pub fn new(inner: F, dir: PathBuf) -> Self {
-        Self { inner, dir }
+        Self {
+            inner,
+            dir,
+            fetched: None,
+        }
+    }
+
+    /// Also records the pages it fetches from the web (`take_fetched`), as
+    /// `serve` needs.
+    pub fn recording(inner: F, dir: PathBuf) -> Self {
+        Self {
+            fetched: Some(std::cell::RefCell::default()),
+            ..Self::new(inner, dir)
+        }
+    }
+
+    /// The pages fetched from the web since the last call, with their copy's
+    /// stamp when each fetch ended.
+    pub fn take_fetched(&self) -> Vec<(String, CopyStamp)> {
+        self.fetched.as_ref().map(|f| f.take()).unwrap_or_default()
     }
 }
 
 impl<F: Fetcher> Fetcher for CapturedFetcher<F> {
     async fn fetch(&self, url: &str) -> Result<FetchedPage, FetchError> {
-        match read_saved(&self.dir, url) {
-            Some(page) => Ok(page),
-            None => self.inner.fetch(url).await,
+        if let Some(page) = read_saved(&self.dir, url) {
+            return Ok(page);
         }
+        let fetched = self.inner.fetch(url).await;
+        // Before reading, so a copy written after the read shows as new.
+        let stamp = self.fetched.as_ref().map(|_| copy_stamp(&self.dir, url));
+        // The browser may send its copy while the page is being fetched (a
+        // tab reloaded and sent again): that copy is what the person saw, so
+        // it wins over the fetch, failed or not.
+        if let Some(page) = read_saved(&self.dir, url) {
+            return Ok(page);
+        }
+        if let (Some(list), Some(stamp)) = (&self.fetched, stamp) {
+            list.borrow_mut().push((url.to_string(), stamp));
+        }
+        fetched
     }
 }
 

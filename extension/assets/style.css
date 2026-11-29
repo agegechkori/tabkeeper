@@ -129,6 +129,26 @@ label.option code {
   white-space: nowrap;
 }
 
+label.option.choice {
+  align-items: center;
+  justify-content: space-between;
+}
+
+select {
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+#reopen {
+  margin-top: 4px;
+  font-size: 12px;
+}
+
 label.option:has(input:disabled) {
   cursor: default;
   color: var(--muted);
