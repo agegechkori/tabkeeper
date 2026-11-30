@@ -5,6 +5,7 @@ import {
   checkWatched,
   closeTabs,
   currentSession,
+  forgetWatched,
   newSend,
   noteActivated,
   noteRemoved,
@@ -88,10 +89,13 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
     if (close !== 'never' && pages.length > 0) {
       const closePinned = await closePinnedItem.getValue().catch(() => false);
       const plan = planClosing(sent, received.pages, close, closePinned);
-      const { closed, stuck, used } = await closeTabs(
+      const { closed, asks, last, stays, stuck, used } = await closeTabs(
         plan.now.map(({ tab }) => ({ id: tab.id!, url: tab.url! })),
         sendRef,
       );
+      // A page that asked whether to leave it is the person's: no earlier
+      // send closes its tab either.
+      await forgetWatched(asks);
       // A tab the browser wouldn't close for now (one being dragged) closes
       // once its page is archived instead.
       const retry = plan.now.filter(({ tab }) => stuck.includes(tab.id!));
@@ -113,6 +117,9 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
           later,
           // Switched to: left open now, or not waiting.
           inUse: used + waiting.length - later,
+          asks: asks.length,
+          last: last.length,
+          refused: stays,
           archived: plan.archived,
           fetched: plan.fetched,
           views: plan.views,

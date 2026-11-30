@@ -50,6 +50,8 @@ export interface ClosedTab {
   /** Tells this record from all others. */
   id: string;
   url: string;
+  /** The tab's id in its session: "Reopen" leaves out a tab still open. */
+  tabId?: number;
   windowId?: number;
   /** Its position when it closed: undoing the closes in reverse puts it back there. */
   index?: number;

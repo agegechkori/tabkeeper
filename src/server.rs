@@ -749,6 +749,17 @@ async fn run_once<F: Fetcher, L: Llm>(
         anyhow::Ok(summary)
     }
     .await;
+    // A save whose rollback failed may have left its transaction open: it
+    // would keep the archive locked until the next run's first save. If it
+    // can't be ended, a new connection replaces this one, whose closing ends
+    // it.
+    if let Err(err) = db.rollback_open() {
+        eprintln!("warning: {err:#}");
+        match Db::open(&out.join("tabkeeper.db")) {
+            Ok(fresh) => *db = fresh,
+            Err(err) => eprintln!("warning: opening the archive again: {err:#}"),
+        }
+    }
     // Under the HTTP side's lock, which `accept` holds from reading a page's
     // status until its copy is kept and the page added, so no copy is
     // forgotten between being kept and its page being added. Only file

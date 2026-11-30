@@ -404,11 +404,19 @@ impl Db {
     /// waiting as long as the busy timeout allows for another connection's
     /// to end. `commit` or `rollback` ends it.
     pub fn begin_write(&self) -> Result<()> {
-        // One a failed rollback left open would keep the write lock.
-        if !self.conn.is_autocommit() {
-            self.conn.execute_batch("ROLLBACK").ok();
-        }
+        self.rollback_open()?;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    /// Ends a transaction left open on this connection, as a failed rollback
+    /// can leave one: it would keep the archive's write lock.
+    pub fn rollback_open(&self) -> Result<()> {
+        if !self.conn.is_autocommit() {
+            self.conn
+                .execute_batch("ROLLBACK")
+                .context("ending a transaction left open")?;
+        }
         Ok(())
     }
 

@@ -60,7 +60,9 @@ Each run ends with a report: how many tabs were done, unreachable or failed (by 
 - a tab of a page archived before, as the archive keeps that earlier copy, not what the tab shows now;
 - a tab you've moved to another page since, or switched to since you sent it, or, waiting for its page to be archived, one playing sound;
 - tabs of one page whose addresses differ after `#`, as a web app can show different things there, and the archive keeps one copy of a page;
-- a tab in a private window.
+- a tab in a private window;
+- the browser's last tab, as closing it would quit some browsers (one waiting to close once archived waits until there are others);
+- a tab whose page asks whether to leave it: it closes only if you leave, and then the browser's own reopen brings it back, not tabkeeper's.
 
 "Reopen" brings back the tabs closed by your last send that closed tabs, where they were. Tabs the browser hasn't loaded (discarded to save memory, or not restored yet) are sent as URLs, and tabkeeper fetches them.
 

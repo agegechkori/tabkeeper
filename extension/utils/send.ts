@@ -202,6 +202,12 @@ export interface ClosingCounts {
   later: number;
   /** Tabs left open as the person switched to them after sending them. */
   inUse: number;
+  /** Tabs left open as their pages ask whether to leave them: they close only if the person leaves. */
+  asks: number;
+  /** The browser's last tab, left open: closing it would quit some browsers. */
+  last: number;
+  /** Tabs the browser wouldn't close. */
+  refused: number;
   archived: number;
   fetched: number;
   views: number;
@@ -209,7 +215,7 @@ export interface ClosingCounts {
 
 /** What closing did, to follow `describe`. */
 export function describeClosing(
-  { closed, later, inUse, archived, fetched, views }: ClosingCounts,
+  { closed, later, inUse, asks, last, refused, archived, fetched, views }: ClosingCounts,
   told: boolean,
 ): string {
   if (!told) return " This tabkeeper doesn't say which tabs it has, so none were closed: update it to close tabs.";
@@ -218,6 +224,10 @@ export function describeClosing(
     closed > 0 && `Closed ${count(closed, 'tab', 'tabs')}.`,
     later > 0 && `${count(later, 'tab closes', 'tabs close')} once archived.`,
     inUse > 0 && `${count(inUse, 'tab stays', 'tabs stay')} open: you switched to ${them(inUse)} after sending ${them(inUse)}.`,
+    asks > 0 &&
+      `${count(asks, "tab's page asks", "tabs' pages ask")} whether to leave: ${asks === 1 ? 'it closes' : 'they close'} only if you leave.`,
+    last > 0 && `${count(last, 'tab stays', 'tabs stay')} open: closing the browser's last tab would close the browser.`,
+    refused > 0 && `${count(refused, 'tab stays', 'tabs stay')} open: the browser wouldn't close ${them(refused)}.`,
     archived > 0 &&
       `${count(archived, 'tab stays', 'tabs stay')} open: ${archived === 1 ? 'its page was' : 'their pages were'} already archived, and the archive keeps that copy.`,
     fetched > 0 &&

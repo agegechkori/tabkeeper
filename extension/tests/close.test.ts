@@ -8,6 +8,8 @@ import {
   forgetSwitches,
   noteActivated,
   noteRemoved,
+  REMOVE_WAIT_MS,
+  SETTLE_MS,
   reopenClosed,
   resumeWatching,
   watch,
@@ -73,7 +75,9 @@ beforeEach(async () => {
     if (!tab) throw new Error(`No tab with id: ${id}`);
     return { ...tab };
   });
-  vi.spyOn(browser.tabs, 'query').mockImplementation(async () => [...tabs.values()].map((t) => ({ ...t })));
+  vi.spyOn(browser.tabs, 'query').mockImplementation(async (info: Browser.tabs.QueryInfo) =>
+    [...tabs.values()].filter((t) => info.windowId === undefined || t.windowId === info.windowId).map((t) => ({ ...t })),
+  );
   vi.spyOn(browser.tabs, 'remove').mockImplementation(async (ids: number | number[]) => {
     for (const id of [ids].flat()) {
       const tab = tabs.get(id);
@@ -155,7 +159,7 @@ describe('closing sent tabs', () => {
       await noteActivated(c, 1);
       await noteActivated(d, 2);
     }) as never);
-    expect(await closeTabs(sent(a, b, c, d), started)).toEqual({ closed: 2, stuck: [], used: 2 });
+    expect(await closeTabs(sent(a, b, c, d), started)).toEqual({ closed: 2, asks: [], last: [], stays: 0, stuck: [], used: 2 });
     expect(urls()).toEqual(['https://b.example/', 'https://d.example/', 'https://keep.example/', 'https://other.example/']);
     expect(await reopenUrls()).toEqual(['https://a.example/', 'https://c.example/']);
   });
@@ -168,7 +172,7 @@ describe('closing sent tabs', () => {
     remove.mockImplementationOnce(original as never).mockImplementationOnce(async () => {
       throw new Error('Tabs cannot be edited right now (user may be dragging a tab).');
     });
-    expect(await closeTabs(sent(a!, b!, c!), send())).toEqual({ closed: 2, stuck: [b], used: 0 });
+    expect(await closeTabs(sent(a!, b!, c!), send())).toEqual({ closed: 2, asks: [], last: [], stays: 0, stuck: [b], used: 0 });
     expect(urlsOf(1)).toEqual(['https://keep.example/', 'https://b.example/']);
     await reopenClosed();
     expect(urlsOf(1)).toEqual(['https://keep.example/', 'https://a.example/', 'https://b.example/', 'https://c.example/']);
@@ -183,53 +187,175 @@ describe('closing sent tabs', () => {
       await original(ids);
       tabs.get(b)!.url = 'https://b.example/next';
     }) as never);
-    expect(await closeTabs(sent(a, b), send())).toEqual({ closed: 1, stuck: [], used: 0 });
+    expect(await closeTabs(sent(a, b), send())).toEqual({ closed: 1, asks: [], last: [], stays: 0, stuck: [], used: 0 });
     expect(urls()).toEqual(['https://b.example/next']);
   });
 
-  it('keeps the browser open when the person closes its other last tab meanwhile', async () => {
+  it("leaves the browser's last tab open, though the person closed the other one meanwhile", async () => {
     const a = openTab('https://a.example/');
     const b = openTab('https://b.example/');
     const query = vi.mocked(browser.tabs.query);
     const original = query.getMockImplementation() as (info: Browser.tabs.QueryInfo) => Promise<Browser.tabs.Tab[]>;
-    query.mockImplementationOnce(original as never).mockImplementationOnce((async (info: Browser.tabs.QueryInfo) => {
-      tabs.delete(b);
+    query.mockImplementation((async (info: Browser.tabs.QueryInfo) => {
+      if (info.windowId === undefined) tabs.delete(b);
       return original(info);
     }) as never);
-    expect((await closeTabs(sent(a, b), send())).closed).toBe(1);
-    expect(urls()).toEqual(['about:newtab']);
+    expect(await closeTabs(sent(a, b), send())).toEqual({ closed: 0, asks: [], last: [a], stays: 0, stuck: [], used: 0 });
+    expect(urls()).toEqual(['https://a.example/']);
   });
 
-  it('keeps the browser open when two closes at once take its last tabs', async () => {
+  it("leaves the browser's last tab open when two closes at once would take its last tabs", async () => {
     const a = openTab('https://a.example/');
     const b = openTab('https://b.example/');
     const closed = await Promise.all([closeTabs(sent(a), send()), closeTabs(sent(b), send())]);
-    expect(closed.map((c) => c.closed)).toEqual([1, 1]);
-    expect(urls()).toEqual(['about:newtab']);
+    expect(closed.map((c) => [c.closed, c.last])).toEqual([
+      [1, []],
+      [0, [b]],
+    ]);
+    expect(urls()).toEqual(['https://b.example/']);
   });
 
-  it("opens a window to keep the browser open if its window takes no new tab, and else leaves the last tab", async () => {
+  it('gives up on a close its page holds up, as when it asks whether to leave, so later closes go on', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      openTab('https://keep.example/');
+      const a = openTab('https://a.example/');
+      const b = openTab('https://b.example/');
+      // The page asks whether to leave it, and the person doesn't answer.
+      vi.mocked(browser.tabs.remove).mockImplementationOnce((() => new Promise<void>(() => undefined)) as never);
+      const first = closeTabs(sent(a), send());
+      const second = closeTabs(sent(b), send());
+      await vi.advanceTimersByTimeAsync(REMOVE_WAIT_MS + SETTLE_MS);
+      expect(await first).toEqual({ closed: 0, asks: [a], last: [], stays: 0, stuck: [], used: 0 });
+      expect((await second).closed).toBe(1);
+      expect(urls()).toEqual(['https://a.example/', 'https://keep.example/']);
+      // a is the person's to close: the browser's own reopen brings it back.
+      expect(await reopenUrls()).toEqual(['https://b.example/']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('closes the other tabs while one waits for the person to answer whether to leave its page', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const a = openTab('https://a.example/');
+      const b = openTab('https://b.example/');
+      vi.mocked(browser.tabs.remove).mockImplementationOnce((() => new Promise<void>(() => undefined)) as never);
+      const closing = closeTabs(sent(a, b), send());
+      await vi.advanceTimersByTimeAsync(REMOVE_WAIT_MS + SETTLE_MS);
+      expect(await closing).toEqual({ closed: 1, asks: [a], last: [], stays: 0, stuck: [], used: 0 });
+      expect(urls()).toEqual(['https://a.example/']);
+      expect(await reopenUrls()).toEqual(['https://b.example/']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counts a tab as closed when the browser says so a moment before it is gone, as Firefox does', async () => {
+    openTab('https://keep.example/');
     const a = openTab('https://a.example/');
-    vi.mocked(browser.tabs.create).mockRejectedValueOnce(new Error('a popup window'));
-    expect((await closeTabs(sent(a), send())).closed).toBe(1);
-    expect(browser.windows.create).toHaveBeenCalledTimes(1);
+    const remove = vi.mocked(browser.tabs.remove);
+    const original = remove.getMockImplementation() as (ids: number | number[]) => Promise<void>;
+    remove.mockImplementationOnce((async (ids: number | number[]) => {
+      setTimeout(() => void original(ids), 200);
+    }) as never);
+    expect(await closeTabs(sent(a), send())).toEqual({ closed: 1, asks: [], last: [], stays: 0, stuck: [], used: 0 });
+    expect(await reopenUrls()).toEqual(['https://a.example/']);
+  });
+
+  it("doesn't try again a tab the browser won't close for a reason other than a drag", async () => {
+    openTab('https://keep.example/');
+    const a = openTab('https://a.example/');
+    vi.mocked(browser.tabs.remove).mockRejectedValueOnce(new Error('Tab is a devtools window'));
+    expect(await closeTabs(sent(a), send())).toEqual({ closed: 0, asks: [], last: [], stays: 1, stuck: [], used: 0 });
+  });
+
+  it('counts a tab still open after the browser said it closed as one asking whether to leave, as Firefox does', async () => {
+    openTab('https://keep.example/');
+    const a = openTab('https://a.example/');
+    vi.mocked(browser.tabs.remove).mockResolvedValueOnce(undefined);
+    expect(await closeTabs(sent(a), send())).toEqual({ closed: 0, asks: [a], last: [], stays: 0, stuck: [], used: 0 });
+    expect(await reopenUrls()).toEqual([]);
+  });
+
+  it('keeps "Reopen" for the send before when the only tab of a newer send asks whether to leave its page', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      openTab('https://keep.example/');
+      const a = openTab('https://a.example/');
+      const b = openTab('https://b.example/');
+      await closeTabs(sent(a), send());
+      vi.mocked(browser.tabs.remove).mockImplementationOnce((() => new Promise<void>(() => undefined)) as never);
+      const closing = closeTabs(sent(b), send(Date.now() + 1));
+      await vi.advanceTimersByTimeAsync(REMOVE_WAIT_MS + SETTLE_MS);
+      expect((await closing).asks).toEqual([b]);
+      expect(await reopenUrls()).toEqual(['https://a.example/']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps "Reopen" for the send before when a newer one closes nothing', async () => {
+    openTab('https://keep.example/');
+    const a = openTab('https://a.example/');
     const b = openTab('https://b.example/');
-    vi.mocked(browser.tabs.create).mockRejectedValueOnce(new Error('a popup window'));
-    vi.mocked(browser.windows.create).mockRejectedValueOnce(new Error('no window'));
-    expect((await closeTabs(sent(b), send())).closed).toBe(0);
-    expect(urls()).toEqual(['https://b.example/']);
+    await closeTabs(sent(a), send());
+    vi.mocked(browser.tabs.remove).mockRejectedValueOnce(new Error('Tabs cannot be edited right now (user may be dragging a tab).'));
+    expect(await closeTabs(sent(b), send(Date.now() + 1))).toEqual({ closed: 0, asks: [], last: [], stays: 0, stuck: [b], used: 0 });
+    expect(await reopenUrls()).toEqual(['https://a.example/']);
+  });
+
+  it('reopens only once the closing before it is done', async () => {
+    openTab('https://keep.example/');
+    const a = openTab('https://a.example/');
+    const b = openTab('https://b.example/', { windowId: 2 });
+    openTab('https://other.example/', { windowId: 2 });
+    let go!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    const remove = vi.mocked(browser.tabs.remove);
+    const original = remove.getMockImplementation() as (ids: number | number[]) => Promise<void>;
+    remove.mockImplementationOnce((async (ids: number | number[]) => {
+      await gate;
+      await original(ids);
+    }) as never);
+    const closing = closeTabs(sent(a, b), send());
+    const reopening = reopenClosed();
+    // While a closes, the person switches to b: it stays open.
+    await noteActivated(b, 2);
+    go();
+    await Promise.all([closing, reopening]);
+    expect(urls().filter((url) => url === 'https://b.example/')).toHaveLength(1);
+    expect(urls()).toContain('https://a.example/');
+  });
+
+  it('reopens a tab pinned as it was when it closed', async () => {
+    openTab('https://keep.example/');
+    const a = openTab('https://a.example/');
+    await closePinnedItem.setValue(true);
+    const get = vi.mocked(browser.tabs.get);
+    const original = get.getMockImplementation() as (id: number) => Promise<Browser.tabs.Tab>;
+    get.mockImplementationOnce((async (id: number) => {
+      const listed = await original(id);
+      tabs.get(a)!.pinned = true;
+      return listed;
+    }) as never);
+    expect((await closeTabs(sent(a), send())).closed).toBe(1);
+    expect((await reopenItem.getValue()).tabs.map((t) => t.pinned)).toEqual([true]);
   });
 
   it('reopens a tab where it was when it closed, though it was moved after it was sent', async () => {
     openTab('https://keep.example/');
     const a = openTab('https://a.example/');
     openTab('https://other.example/', { windowId: 2 });
-    const query = vi.mocked(browser.tabs.query);
-    const original = query.getMockImplementation() as (info: Browser.tabs.QueryInfo) => Promise<Browser.tabs.Tab[]>;
-    query.mockImplementationOnce((async (info: Browser.tabs.QueryInfo) => {
-      const all = await original(info);
+    const get = vi.mocked(browser.tabs.get);
+    const original = get.getMockImplementation() as (id: number) => Promise<Browser.tabs.Tab>;
+    get.mockImplementationOnce((async (id: number) => {
+      const listed = await original(id);
       moveTab(a, 2, 0);
-      return all;
+      return listed;
     }) as never);
     expect((await closeTabs(sent(a), send())).closed).toBe(1);
     await reopenClosed();
@@ -239,11 +365,11 @@ describe('closing sent tabs', () => {
     ]);
   });
 
-  it('opens a new tab before closing every tab the browser has, so it stays open', async () => {
+  it("leaves the browser's last tab open, as closing it would quit some browsers", async () => {
     const a = openTab('https://a.example/');
     const b = openTab('https://b.example/');
-    expect((await closeTabs(sent(a, b), send())).closed).toBe(2);
-    expect(urls()).toEqual(['about:newtab']);
+    expect(await closeTabs(sent(a, b), send())).toEqual({ closed: 1, asks: [], last: [b], stays: 0, stuck: [], used: 0 });
+    expect(urls()).toEqual(['https://b.example/']);
   });
 
   it('reopens tabs where they were, undoing the closes in reverse, or in a new window if theirs closed', async () => {
@@ -495,6 +621,107 @@ describe('closing tabs once their pages are archived', () => {
     await checkWatched(now + 30_000);
     expect(urls()).not.toContain('https://a.example/');
     expect(await reopenUrls()).toEqual(['https://a.example/']);
+  });
+
+  it('leaves "Reopen" alone while a waiting tab is the one in front', async () => {
+    openTab('https://keep.example/');
+    const now = Date.now();
+    const a = openTab('https://a.example/', { active: true });
+    await watch([await entry(a, 'a', now)]);
+    states({ a: 'archived' });
+    const writes = vi.spyOn(reopenItem, 'setValue');
+    await checkWatched(now);
+    expect(writes).not.toHaveBeenCalled();
+    expect((await watchedItem.getValue()).map((w) => w.tabId)).toEqual([a]);
+  });
+
+  it('decides whether a waiting tab is in use right before closing it, as a close of another send may go first', async () => {
+    openTab('https://keep.example/');
+    const now = Date.now();
+    const a = openTab('https://a.example/');
+    const other = openTab('https://other.example/');
+    await watch([await entry(a, 'a', now)]);
+    states({ a: 'archived' });
+    let go!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    const remove = vi.mocked(browser.tabs.remove);
+    const original = remove.getMockImplementation() as (ids: number | number[]) => Promise<void>;
+    remove.mockImplementationOnce((async (ids: number | number[]) => {
+      await gate;
+      await original(ids);
+    }) as never);
+    const sending = closeTabs(sent(other), send());
+    const checking = checkWatched(now);
+    // The check waits for its turn; meanwhile a becomes the tab in front.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    tabs.get(a)!.active = true;
+    go();
+    await Promise.all([sending, checking]);
+    expect(urls()).toContain('https://a.example/');
+    expect((await watchedItem.getValue()).map((w) => w.tabId)).toEqual([a]);
+  });
+
+  it("keeps a waiting tab waiting while it's the browser's last tab, and closes it once there are others", async () => {
+    const now = Date.now();
+    const a = openTab('https://a.example/');
+    // The person is in another app: the window isn't in front.
+    inFront = 2;
+    await watch([await entry(a, 'a', now)]);
+    states({ a: 'archived' });
+    await checkWatched(now);
+    expect(urls()).toEqual(['https://a.example/']);
+    expect((await watchedItem.getValue()).map((w) => w.tabId)).toEqual([a]);
+    openTab('https://new.example/');
+    await checkWatched(now + 30_000);
+    expect(urls()).toEqual(['https://new.example/']);
+  });
+
+  it("keeps the tab the person reads waiting while another tab's page asks whether to leave it", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      openTab('https://keep.example/');
+      const now = Date.now();
+      const a = openTab('https://a.example/');
+      const c = openTab('https://c.example/', { active: true });
+      await watch([await entry(a, 'a', now), await entry(c, 'c', now)]);
+      states({ a: 'archived', c: 'archived' });
+      // a's page asks whether to leave it, and the browser brings a to the
+      // front to ask.
+      vi.mocked(browser.tabs.remove).mockImplementationOnce((async () => {
+        tabs.get(a)!.active = true;
+        tabs.get(c)!.active = false;
+        return new Promise<void>(() => undefined);
+      }) as never);
+      const checking = checkWatched(now);
+      await vi.advanceTimersByTimeAsync(REMOVE_WAIT_MS + SETTLE_MS);
+      await checking;
+      expect(urls()).toContain('https://c.example/');
+      expect((await watchedItem.getValue()).map((w) => w.tabId)).toEqual([c]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops every wait for a tab whose page asked whether to leave it, so it isn't asked again", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      openTab('https://keep.example/');
+      const now = Date.now();
+      const x = openTab('https://x.example/');
+      await watch([await entry(x, 'x', now, { send: 'first' }), await entry(x, 'x', now + 1, { send: 'second' })]);
+      states({ x: 'archived' });
+      const remove = vi.mocked(browser.tabs.remove);
+      remove.mockImplementationOnce((() => new Promise<void>(() => undefined)) as never);
+      const checking = checkWatched(now + 2);
+      await vi.advanceTimersByTimeAsync(REMOVE_WAIT_MS + SETTLE_MS);
+      await checking;
+      expect(remove).toHaveBeenCalledTimes(1);
+      expect(await watchedItem.getValue()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('counts only the tabs that wait: one switched to since it was sent is in use', async () => {

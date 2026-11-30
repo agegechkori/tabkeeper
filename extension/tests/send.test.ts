@@ -237,10 +237,17 @@ group('planClosing', () => {
   });
 
   it('says what closing did', () => {
-    const none = { closed: 0, later: 0, inUse: 0, archived: 0, fetched: 0, views: 0 };
+    const none = { closed: 0, later: 0, inUse: 0, asks: 0, last: 0, refused: 0, archived: 0, fetched: 0, views: 0 };
     expect(describeClosing({ ...none, closed: 2 }, true)).toBe(' Closed 2 tabs.');
     expect(describeClosing({ ...none, closed: 1, later: 3 }, true)).toBe(' Closed 1 tab. 3 tabs close once archived.');
     expect(describeClosing({ ...none, inUse: 1 }, true)).toBe(' 1 tab stays open: you switched to it after sending it.');
+    expect(describeClosing({ ...none, refused: 1 }, true)).toBe(" 1 tab stays open: the browser wouldn't close it.");
+    expect(describeClosing({ ...none, closed: 2, last: 1 }, true)).toBe(
+      " Closed 2 tabs. 1 tab stays open: closing the browser's last tab would close the browser.",
+    );
+    expect(describeClosing({ ...none, closed: 1, asks: 1 }, true)).toBe(
+      " Closed 1 tab. 1 tab's page asks whether to leave: it closes only if you leave.",
+    );
     expect(describeClosing({ ...none, archived: 2 }, true)).toBe(
       ' 2 tabs stay open: their pages were already archived, and the archive keeps that copy.',
     );
