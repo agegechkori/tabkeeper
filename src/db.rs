@@ -152,6 +152,15 @@ pub struct Db {
     version: i32,
 }
 
+/// A page's status, and its note: its file name, if it has one, and when
+/// the page was last saved (RFC 3339).
+#[derive(Debug, Clone)]
+pub struct PageNote {
+    pub status: String,
+    pub note_file: Option<String>,
+    pub saved: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingPage {
     pub id: i64,
@@ -222,8 +231,9 @@ fn blob_to_vector(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// A page's tags in place of the ones it had, in order.
-fn replace_page_tags(tx: &rusqlite::Transaction, page_id: i64, tags: &[(String, i64)]) -> Result<()> {
+/// A page's tags in place of the ones it had, in order, in a transaction or
+/// savepoint `tx` of the connection.
+fn replace_page_tags(tx: &rusqlite::Connection, page_id: i64, tags: &[(String, i64)]) -> Result<()> {
     tx.execute("DELETE FROM page_tags WHERE page_id = ?1", [page_id])?;
     for (position, (raw, tag_id)) in tags.iter().enumerate() {
         tx.execute(
@@ -390,6 +400,36 @@ impl Db {
         Ok(())
     }
 
+    /// Begins a write transaction on this connection at once (IMMEDIATE),
+    /// waiting as long as the busy timeout allows for another connection's
+    /// to end. `commit` or `rollback` ends it.
+    pub fn begin_write(&self) -> Result<()> {
+        self.rollback_open()?;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    /// Ends a transaction left open on this connection, as a failed rollback
+    /// can leave one: it would keep the archive's write lock.
+    pub fn rollback_open(&self) -> Result<()> {
+        if !self.conn.is_autocommit() {
+            self.conn
+                .execute_batch("ROLLBACK")
+                .context("ending a transaction left open")?;
+        }
+        Ok(())
+    }
+
+    pub fn commit(&self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    pub fn rollback(&self) -> Result<()> {
+        self.conn.execute_batch("ROLLBACK")?;
+        Ok(())
+    }
+
     /// Runs `f` in one write transaction on this connection, begun at once
     /// (IMMEDIATE, so a write later in it can't fail on a stale read):
     /// other connections see all of its writes, or none if it fails.
@@ -504,7 +544,8 @@ impl Db {
         )
     }
 
-    /// `tags_pending`: None keeps the page's value.
+    /// `tags_pending`: None keeps the page's value. A savepoint, so it can be
+    /// part of a transaction already begun (`begin_write`).
     fn save(
         &mut self,
         page_id: i64,
@@ -514,7 +555,7 @@ impl Db {
         tags_pending: Option<bool>,
     ) -> Result<()> {
         let (kind, message) = error.unzip();
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         tx.execute(
             "UPDATE pages SET status = ?2, error_kind = ?3, error = ?4, title = ?5, summary = ?6, lang = ?7,
                               processed_at = ?8, page_title = ?9, tags_pending = COALESCE(?10, tags_pending)
@@ -687,10 +728,27 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// One page's links of `tag_links`.
+    pub fn tag_links_of(&self, page_id: i64) -> Result<Vec<(i64, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT page_id, resolved_tag_id FROM page_tags WHERE page_id = ?1")?;
+        let rows = stmt.query_map([page_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Pages that get a note: done ones, and the unreachable and failed ones,
     /// which get stub notes.
     pub fn note_pages(&self) -> Result<Vec<DonePage>> {
         self.pages_where("status != 'pending'")
+    }
+
+    /// One page with a note (`note_pages`), if it's one.
+    pub fn note_page(&self, page_id: i64) -> Result<Option<DonePage>> {
+        Ok(self
+            .pages_where(&format!("status != 'pending' AND id = {page_id}"))?
+            .into_iter()
+            .next())
     }
 
     fn pages_where(&self, condition: &str) -> Result<Vec<DonePage>> {
@@ -730,6 +788,24 @@ impl Db {
         Ok(self
             .conn
             .query_row("SELECT status FROM pages WHERE url = ?1", [url], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// A page's status, its note's file name and when it was last saved.
+    pub fn page_status_and_note(&self, url: &str) -> Result<Option<PageNote>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT status, note_file, processed_at FROM pages WHERE url = ?1",
+                [url],
+                |r| {
+                    Ok(PageNote {
+                        status: r.get(0)?,
+                        note_file: r.get(1)?,
+                        saved: r.get(2)?,
+                    })
+                },
+            )
             .optional()?)
     }
 

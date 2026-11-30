@@ -18,6 +18,13 @@
         <input id="token" type="password" required spellcheck="false" autocomplete="off" />
         <small>The token <code>tabkeeper serve</code> prints. It's also in <code>server-token</code> in your archive folder.</small>
       </label>
+      <label class="option">
+        <input id="close-pinned" type="checkbox" />
+        <span>
+          Close pinned tabs too
+          <small>When the popup closes the tabs it sent. Off, pinned tabs stay open.</small>
+        </span>
+      </label>
       <div class="actions">
         <button type="submit">Save</button>
         <button id="test" type="button" class="secondary">Test connection</button>

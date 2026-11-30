@@ -19,6 +19,30 @@ export interface Received {
   invalid: string[];
   /** The waiting pages get summaries only; `tabkeeper revise-tags` tags them later. */
   tags_later: boolean;
+  /** Tab by tab, in the order sent. Missing from an older tabkeeper. */
+  pages?: PageOutcome[];
+}
+
+/** What became of one sent page (the server's `PageOutcome`). */
+export interface PageOutcome {
+  /**
+   * added, retried or waiting (it waits to be archived); archived (already); failed_before;
+   * duplicate; filtered; not_web; invalid.
+   */
+  outcome: string;
+  /** The page as the archive knows it, to ask about it later; null if it isn't in the archive. */
+  key: string | null;
+  /** The server has what it needs of the page, so its tab isn't needed for it any more. */
+  kept: boolean;
+  /** For a duplicate: the position, in the request, of the tab its page was taken from. */
+  same_as?: number;
+}
+
+/** Where a page is (`POST /api/pages/status`). */
+export interface PageState {
+  key: string;
+  /** archived: summarized and saved, its note written. */
+  state: 'waiting' | 'archived' | 'failed' | 'unreachable' | 'unknown';
 }
 
 /** The archive, as `GET /api/status` reports it. */
@@ -75,8 +99,12 @@ async function request(settings: Settings, path: string, init: RequestInit = {})
   return response;
 }
 
+/** How long the server may take to answer a question about its pages. */
+const ANSWER_WAIT_MS = 20_000;
+
 export async function getStatus(settings: Settings): Promise<Status> {
-  return (await request(settings, '/api/status')).json() as Promise<Status>;
+  const response = await request(settings, '/api/status', { signal: AbortSignal.timeout(ANSWER_WAIT_MS) });
+  return response.json() as Promise<Status>;
 }
 
 /** Sends pages to archive; with `tagsLater`, for summaries only, their tags coming later. */
@@ -87,6 +115,23 @@ export async function postPages(settings: Settings, pages: SentPage[], tagsLater
     body: JSON.stringify({ pages, tags_later: tagsLater }),
   });
   const received = (await response.json()) as Received;
-  // An older tabkeeper doesn't say: it tagged the pages.
-  return { ...received, tags_later: received.tags_later === true };
+  // An older tabkeeper doesn't say: it tagged the pages, and it doesn't say
+  // what became of each tab.
+  return {
+    ...received,
+    tags_later: received.tags_later === true,
+    pages: Array.isArray(received.pages) ? received.pages : undefined,
+  };
+}
+
+/** Where each of these pages is, by the keys the server gave them. */
+export async function getPageStates(settings: Settings, keys: string[]): Promise<PageState[]> {
+  const response = await request(settings, '/api/pages/status', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keys }),
+    // A server that took the request and doesn't answer mustn't hold up the next checks.
+    signal: AbortSignal.timeout(ANSWER_WAIT_MS),
+  });
+  return ((await response.json()) as { pages: PageState[] }).pages;
 }

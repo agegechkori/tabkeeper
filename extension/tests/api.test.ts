@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getStatus, postPages, ServerError } from '@/utils/api';
+import { getPageStates, getStatus, postPages, ServerError } from '@/utils/api';
 
 const settings = { server: 'http://127.0.0.1:7343', token: 'secret' };
 
@@ -39,7 +39,24 @@ describe('the server API', () => {
 
   it("takes an older tabkeeper's silence to mean it tagged the pages", async () => {
     vi.stubGlobal('fetch', answer(200, { added: 1 }));
-    expect((await postPages(settings, [{ url: 'https://a.example/' }], true)).tags_later).toBe(false);
+    const received = await postPages(settings, [{ url: 'https://a.example/' }], true);
+    expect(received.tags_later).toBe(false);
+    expect(received.pages).toBeUndefined();
+  });
+
+  it('passes on what became of each tab', async () => {
+    const pages = [{ outcome: 'added', key: 'https://a.example/', kept: true }];
+    vi.stubGlobal('fetch', answer(200, { added: 1, pages }));
+    expect((await postPages(settings, [{ url: 'https://a.example/', html: '<p>A</p>' }])).pages).toEqual(pages);
+  });
+
+  it('asks where pages are by their keys', async () => {
+    const fetch = answer(200, { pages: [{ key: 'https://a.example/', state: 'archived' }] });
+    vi.stubGlobal('fetch', fetch);
+    expect(await getPageStates(settings, ['https://a.example/'])).toEqual([{ key: 'https://a.example/', state: 'archived' }]);
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(String(url)).toBe('http://127.0.0.1:7343/api/pages/status');
+    expect(JSON.parse(String(init?.body))).toEqual({ keys: ['https://a.example/'] });
   });
 
   it('reads the status', async () => {

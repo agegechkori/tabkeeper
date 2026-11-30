@@ -1,6 +1,6 @@
 import '@/assets/style.css';
 import { getStatus } from '@/utils/api';
-import { DEFAULT_SERVER, serverItem, tokenItem, type Settings } from '@/utils/settings';
+import { closePinnedItem, DEFAULT_SERVER, serverItem, tokenItem, type Settings } from '@/utils/settings';
 
 const form = document.querySelector<HTMLFormElement>('#form')!;
 const server = document.querySelector<HTMLInputElement>('#server')!;
@@ -36,4 +36,16 @@ document.querySelector('#test')!.addEventListener('click', () => void test());
 void Promise.all([serverItem.getValue(), tokenItem.getValue()]).then(([s, t]) => {
   server.value = s;
   token.value = t;
+});
+
+// Saved as it changes: it isn't part of the connection.
+const closePinned = document.querySelector<HTMLInputElement>('#close-pinned')!;
+void closePinnedItem.getValue().then((value) => {
+  closePinned.checked = value;
+});
+closePinned.addEventListener('change', () => {
+  closePinnedItem.setValue(closePinned.checked).catch(() => {
+    closePinned.checked = !closePinned.checked;
+    say("Couldn't save that setting. Try again.", false);
+  });
 });

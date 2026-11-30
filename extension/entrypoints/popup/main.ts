@@ -1,15 +1,61 @@
 import '@/assets/style.css';
 import { browser, type Browser } from 'wxt/browser';
 import { getStatus } from '@/utils/api';
-import type { SendStarted, SendTabs } from '@/utils/messages';
+import { CLOSE_WHEN, type CloseWhen, type ReopenTabs, type SendStarted, type SendTabs } from '@/utils/messages';
 import { isWebPage } from '@/utils/send';
-import { jobItem, loadSettings, tagsLaterItem, type Job } from '@/utils/settings';
+import {
+  closeWhenItem,
+  jobItem,
+  loadSettings,
+  reopenItem,
+  tagsLaterItem,
+  type ClosedTab,
+  type Job,
+} from '@/utils/settings';
 
 const statusLine = document.querySelector<HTMLParagraphElement>('#status')!;
 const scopes = document.querySelector<HTMLDivElement>('#scopes')!;
 const jobLine = document.querySelector<HTMLParagraphElement>('#job')!;
 const tagsLater = document.querySelector<HTMLInputElement>('#tags-later')!;
 const tagsLaterHint = document.querySelector<HTMLElement>('#tags-later-hint')!;
+const closeWhen = document.querySelector<HTMLSelectElement>('#close-when')!;
+const reopen = document.querySelector<HTMLButtonElement>('#reopen')!;
+
+/** When the sent tabs close, as saved: every send carries it. */
+let chosenClose: CloseWhen = 'never';
+
+closeWhen.addEventListener('change', () => {
+  const previous = chosenClose;
+  chosenClose = closeWhen.value as CloseWhen;
+  closeWhenItem.setValue(chosenClose).catch(() => {
+    chosenClose = previous;
+    closeWhen.value = previous;
+    jobLine.textContent = "Couldn't save that choice, so it's undone. Try again.";
+    jobLine.className = 'job error';
+  });
+});
+
+function showReopen(closed: ClosedTab[]): void {
+  reopen.hidden = closed.length === 0;
+  reopen.textContent = `Reopen ${plural(closed.length, 'closed tab', 'closed tabs')}`;
+}
+
+reopen.addEventListener('click', () => {
+  reopen.disabled = true;
+  const message: ReopenTabs = { type: 'tabkeeper:reopen' };
+  void (browser.runtime.sendMessage(message) as Promise<SendStarted | undefined>)
+    // No background to take the message (it's starting, or was just updated): no answer.
+    .catch(() => undefined)
+    .then((answer) => {
+      if (!answer?.started) {
+        jobLine.textContent = answer?.reason ?? "The extension's background didn't answer. Try again.";
+        jobLine.className = 'job error';
+      }
+    })
+    .finally(() => {
+      reopen.disabled = false;
+    });
+});
 
 /**
  * The person's own choice, which every send carries. While the server decides for them, the box
@@ -132,6 +178,7 @@ async function send(tabs: Browser.tabs.Tab[]): Promise<void> {
     type: 'tabkeeper:send',
     tabIds: tabs.flatMap((tab) => (tab.id === undefined ? [] : [tab.id])),
     tagsLater: chosenTagsLater,
+    close: chosenClose,
   };
   const answer = (await browser.runtime.sendMessage(message)) as SendStarted | undefined;
   if (!answer?.started) {
@@ -157,17 +204,24 @@ function addScope(label: string, tabs: Browser.tabs.Tab[]): void {
 }
 
 async function main(): Promise<void> {
-  // The saved choice comes before any button, so a send at once uses it.
-  const [active, selected, window, all, saved] = await Promise.all([
+  // The saved choices come before any button, so a send at once uses them.
+  const [active, selected, window, all, saved, close, closed] = await Promise.all([
     browser.tabs.query({ active: true, currentWindow: true }),
     browser.tabs.query({ highlighted: true, currentWindow: true }),
     browser.tabs.query({ currentWindow: true }),
     browser.tabs.query({}),
-    // Without the saved choice, the popup still works, with tags now.
+    // Without the saved choices, the popup still works: tags now, no tab closed.
     tagsLaterItem.getValue().catch(() => false),
+    closeWhenItem.getValue().catch((): CloseWhen => 'never'),
+    reopenItem.getValue().then((list) => list.tabs).catch((): ClosedTab[] => []),
   ]);
   chosenTagsLater = saved;
   showTagsOption('unknown');
+  chosenClose = CLOSE_WHEN.includes(close) ? close : 'never';
+  closeWhen.value = chosenClose;
+  closeWhen.disabled = false;
+  showReopen(closed);
+  reopenItem.watch((list) => showReopen(list?.tabs ?? []));
   addScope('This tab', active);
   if (selected.length > 1) addScope('Selected tabs', selected);
   addScope('This window', window);

@@ -1,10 +1,13 @@
-import type { Received, SentPage } from './api';
+import type { PageOutcome, Received, SentPage } from './api';
+import type { CloseWhen } from './messages';
 
 /** What the extension needs to know of a tab. */
 export interface TabInfo {
   id?: number;
   url?: string;
   title?: string;
+  pinned?: boolean;
+  incognito?: boolean;
 }
 
 /** A page's HTML is cut to this many characters; the server cuts it to 5 MB anyway. */
@@ -25,13 +28,14 @@ export function isWebPage(url: string | undefined): url is string {
  * The tabs' pages, in tab order: each web page's URL and title, and its HTML
  * as the browser has it when `read` can get it (not from a tab that isn't
  * loaded, or a page the browser keeps scripts out of). Without HTML, the
- * server fetches the page.
+ * server fetches the page. `tabs` are the tabs the pages came from, in the
+ * same order.
  */
 export async function readTabs<T extends TabInfo>(
   tabs: T[],
   read: (tab: T) => Promise<string | undefined>,
   progress: (read: number, total: number) => void | Promise<void> = () => {},
-): Promise<{ pages: SentPage[]; notWeb: number }> {
+): Promise<{ pages: SentPage[]; tabs: T[]; notWeb: number }> {
   const web = tabs.filter((tab) => isWebPage(tab.url));
   const pages: SentPage[] = new Array(web.length);
   let next = 0;
@@ -57,7 +61,7 @@ export async function readTabs<T extends TabInfo>(
     }
   };
   await Promise.all(Array.from({ length: Math.min(READ_AT_ONCE, web.length) }, worker));
-  return { pages, notWeb: tabs.length - web.length };
+  return { pages, tabs: web, notWeb: tabs.length - web.length };
 }
 
 /** Splits pages into requests of at most `maxChars` of HTML and `maxPages` pages; a bigger page goes alone. */
@@ -80,7 +84,18 @@ export function batches(pages: SentPage[], maxChars = MAX_BATCH_CHARS, maxPages 
 }
 
 export function emptyReceived(): Received {
-  return { added: 0, retried: 0, waiting: 0, known: 0, duplicates: 0, filtered: 0, not_web: 0, invalid: [], tags_later: false };
+  return {
+    added: 0,
+    retried: 0,
+    waiting: 0,
+    known: 0,
+    duplicates: 0,
+    filtered: 0,
+    not_web: 0,
+    invalid: [],
+    tags_later: false,
+    pages: [],
+  };
 }
 
 export function addReceived(a: Received, b: Received): Received {
@@ -94,7 +109,133 @@ export function addReceived(a: Received, b: Received): Received {
     not_web: a.not_web + b.not_web,
     invalid: [...a.invalid, ...b.invalid],
     tags_later: a.tags_later || b.tags_later,
+    // Tab by tab only if every answer says it, so they stay in the order sent.
+    // A repeat's tab is counted within its own request: after a's.
+    pages:
+      a.pages && b.pages
+        ? [
+            ...a.pages,
+            ...b.pages.map((p) => (p.same_as !== undefined ? { ...p, same_as: p.same_as + a.pages!.length } : p)),
+          ]
+        : undefined,
   };
+}
+
+/** Outcomes of a page that waits to be archived. */
+const WAITS = ['added', 'retried', 'waiting', 'duplicate'];
+
+/** Which sent tabs close now, which once their pages are archived, and how many stay as archived before. */
+export interface ClosingPlan<T> {
+  now: { tab: T; key: string }[];
+  later: { tab: T; key: string }[];
+  /** Tabs of pages archived before: they stay open, as the archive keeps its earlier copy. */
+  archived: number;
+  /**
+   * Tabs that close once the server has them, but whose pages the browser couldn't give (not
+   * loaded, or kept from extensions): the server fetches those pages itself, so they stay open.
+   */
+  fetched: number;
+  /**
+   * Tabs of one page whose addresses differ after '#': they can show different things (a web
+   * app's views), and the archive keeps one copy of a page, so they stay open.
+   */
+  views: number;
+}
+
+/** What comes after '#' in an address. */
+const fragment = (url: string) => (url.includes('#') ? url.slice(url.indexOf('#') + 1) : '');
+
+/**
+ * Which sent tabs close. `pages` is the server's answer for `tabs`, tab by tab; without it (an
+ * older tabkeeper), none close. A repeat of a page goes with the tab its page was taken from. A
+ * pinned tab stays unless `closePinned`, and a private tab always does. So does a tab whose page
+ * was archived before: what it shows now isn't what the archive keeps. A page this send queued
+ * may be archived by the time a later request sends another tab of it: that tab goes with it. Tabs
+ * of one page whose addresses differ after '#' stay (`ClosingPlan.views`). A tab whose page is
+ * filtered, invalid, not a web page or failed before stays open too.
+ */
+export function planClosing<T extends TabInfo>(
+  tabs: T[],
+  pages: PageOutcome[] | undefined,
+  close: CloseWhen,
+  closePinned: boolean,
+): ClosingPlan<T> {
+  const plan: ClosingPlan<T> = { now: [], later: [], archived: 0, fetched: 0, views: 0 };
+  if (close === 'never' || !pages || pages.length !== tabs.length) return plan;
+  // A page another tab gave its copy of, maybe in another request, is kept.
+  const keptKeys = new Set(pages.filter((p) => p.kept && p.key).map((p) => p.key));
+  // Each tab's page as answered: a repeat's is the tab's its page was taken from.
+  const answers = pages.map((sent) => (sent.same_as !== undefined ? (pages[sent.same_as] ?? sent) : sent));
+  // Pages this send queued.
+  const queued = new Set(answers.filter((p) => p.key && WAITS.includes(p.outcome)).map((p) => p.key));
+  const fragments = new Map<string, Set<string>>();
+  tabs.forEach((tab, i) => {
+    const key = pages[i]!.key;
+    if (key && tab.url) fragments.set(key, (fragments.get(key) ?? new Set()).add(fragment(tab.url)));
+  });
+  tabs.forEach((tab, i) => {
+    const sent = pages[i]!;
+    const page = answers[i]!;
+    if (tab.id === undefined || tab.url === undefined || tab.incognito || (tab.pinned && !closePinned)) return;
+    const archivedHere = page.outcome === 'archived' && queued.has(sent.key);
+    if (page.outcome === 'archived' && !archivedHere) {
+      plan.archived += 1;
+    } else if (!sent.key || !(WAITS.includes(page.outcome) || archivedHere)) {
+      // Filtered, invalid, failed before: it stays open.
+    } else if ((fragments.get(sent.key)?.size ?? 0) > 1) {
+      plan.views += 1;
+    } else if (close === 'kept') {
+      if (page.kept || keptKeys.has(sent.key)) plan.now.push({ tab, key: sent.key });
+      // Archived from the web while this send went on: the archive keeps that copy.
+      else if (archivedHere) plan.archived += 1;
+      else plan.fetched += 1;
+    } else {
+      plan.later.push({ tab, key: sent.key });
+    }
+  });
+  return plan;
+}
+
+/** What closing did: tabs closed, and the counts of `ClosingPlan`. */
+export interface ClosingCounts {
+  closed: number;
+  later: number;
+  /** Tabs left open as the person switched to them after sending them. */
+  inUse: number;
+  /** Tabs left open as their pages ask whether to leave them: they close only if the person leaves. */
+  asks: number;
+  /** The browser's last tab, left open: closing it would quit some browsers. */
+  last: number;
+  /** Tabs the browser wouldn't close. */
+  refused: number;
+  archived: number;
+  fetched: number;
+  views: number;
+}
+
+/** What closing did, to follow `describe`. */
+export function describeClosing(
+  { closed, later, inUse, asks, last, refused, archived, fetched, views }: ClosingCounts,
+  told: boolean,
+): string {
+  if (!told) return " This tabkeeper doesn't say which tabs it has, so none were closed: update it to close tabs.";
+  const them = (n: number) => (n === 1 ? 'it' : 'them');
+  const parts = [
+    closed > 0 && `Closed ${count(closed, 'tab', 'tabs')}.`,
+    later > 0 && `${count(later, 'tab closes', 'tabs close')} once archived.`,
+    inUse > 0 && `${count(inUse, 'tab stays', 'tabs stay')} open: you switched to ${them(inUse)} after sending ${them(inUse)}.`,
+    asks > 0 &&
+      `${count(asks, "tab's page asks", "tabs' pages ask")} whether to leave: ${asks === 1 ? 'it closes' : 'they close'} only if you leave.`,
+    last > 0 && `${count(last, 'tab stays', 'tabs stay')} open: closing the browser's last tab would close the browser.`,
+    refused > 0 && `${count(refused, 'tab stays', 'tabs stay')} open: the browser wouldn't close ${them(refused)}.`,
+    archived > 0 &&
+      `${count(archived, 'tab stays', 'tabs stay')} open: ${archived === 1 ? 'its page was' : 'their pages were'} already archived, and the archive keeps that copy.`,
+    fetched > 0 &&
+      `${count(fetched, 'tab stays', 'tabs stay')} open: the browser couldn't give ${fetched === 1 ? 'its page' : 'their pages'}, so tabkeeper fetches ${fetched === 1 ? 'it' : 'them'} itself.`,
+    views > 0 &&
+      `${count(views, 'tab stays', 'tabs stay')} open: tabs of one page whose addresses differ after # can show different things, and the archive keeps one copy of a page.`,
+  ].filter(Boolean);
+  return parts.length > 0 ? ` ${parts.join(' ')}` : '';
 }
 
 /** Sends the pages in batches, one request after another, and adds up what the server says. */

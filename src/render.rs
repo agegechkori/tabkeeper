@@ -70,6 +70,45 @@ pub fn render_all(db: &Db, out_dir: &Path, style: TitleStyle, tag_style: TagStyl
     Ok(RenderStats { notes: pages.len() })
 }
 
+/// Writes one archived page's note as `render_all` writes it, as soon as the
+/// page is saved: `serve` does, so a browser tab can close once its page's
+/// note is there. `_tags.md` and `_index.md` wait for `render_all`.
+pub fn render_note(
+    db: &Db,
+    out_dir: &Path,
+    page_id: i64,
+    style: TitleStyle,
+    tag_style: TagStyle,
+) -> Result<()> {
+    let notes_dir = out_dir.join(NOTES_DIR);
+    std::fs::create_dir_all(&notes_dir).with_context(|| format!("creating {}", notes_dir.display()))?;
+    let Some(mut page) = db.note_page(page_id)? else {
+        return Ok(());
+    };
+    assign_note_files(db, std::slice::from_mut(&mut page), &notes_dir)?;
+    // This page's links are enough: a tag's path comes from the tag tree.
+    let links = db.tag_links_of(page_id)?;
+    let counted = count_tree(&db.tags()?, &links);
+    let mut labels: Vec<String> = links
+        .iter()
+        .filter(|(page, _)| *page == page_id)
+        .filter_map(|(_, tag)| counted.iter().find(|t| t.id == *tag))
+        .map(|t| match tag_style {
+            TagStyle::Hierarchical => t.path.clone(),
+            TagStyle::Flat => t.name.clone(),
+        })
+        .collect();
+    labels.sort_unstable();
+    let page_tags: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let file = page
+        .note_file
+        .as_deref()
+        .expect("the note file was just assigned");
+    let path = notes_dir.join(file);
+    std::fs::write(&path, note(&page, &page_tags, style))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
 /// Gives each page without a note file a unique name based on its title.
 /// Names are stored so a note keeps its file name across renders.
 fn assign_note_files(db: &Db, pages: &mut [DonePage], notes_dir: &Path) -> Result<()> {

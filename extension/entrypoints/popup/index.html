@@ -20,7 +20,16 @@
           <small id="tags-later-hint"></small>
         </span>
       </label>
+      <label class="option choice">
+        <span>Close sent tabs</span>
+        <select id="close-when" disabled>
+          <option value="never">Never</option>
+          <option value="kept">Once the server has them</option>
+          <option value="archived">Once archived</option>
+        </select>
+      </label>
       <p id="job" class="job" aria-live="polite"></p>
+      <button id="reopen" class="link" type="button" hidden></button>
     </main>
     <footer>
       <button id="settings" class="link" type="button">Settings</button>
