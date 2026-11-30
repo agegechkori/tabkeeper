@@ -1,97 +1,37 @@
-use anyhow::{Context, Result, bail};
-use globset::{Glob, GlobMatcher};
-use regex::Regex;
-use url::Url;
+use anyhow::{Result, bail};
 
 use crate::config::{FilterConfig, FilterMode};
+pub use tabkeeper_filter::{Filter, List, Source};
 
-/// One URL rule: `domain:example.com` (subdomains included),
-/// `glob:https://*.corp.internal/*`, `regex:^https://mail\.google\.com/` or
-/// `prefix:http://localhost`.
-#[derive(Debug)]
-enum Rule {
-    Domain(String),
-    Glob(GlobMatcher),
-    Regex(Regex),
-    Prefix(String),
-}
-
-impl Rule {
-    fn parse(text: &str) -> Result<Self> {
-        let (kind, value) = text.split_once(':').with_context(|| {
-            format!("filter rule {text:?} needs a kind: domain:, glob:, regex: or prefix:")
-        })?;
-        let value = value.trim();
-        if value.is_empty() {
-            bail!("filter rule {text:?} is empty");
-        }
-        Ok(match kind.trim() {
-            "domain" => Self::Domain(
-                value
-                    .trim_start_matches("*.")
-                    .trim_matches('.')
-                    .to_ascii_lowercase(),
-            ),
-            "glob" => Self::Glob(
-                Glob::new(value)
-                    .with_context(|| format!("filter rule {text:?}"))?
-                    .compile_matcher(),
-            ),
-            "regex" => Self::Regex(Regex::new(value).with_context(|| format!("filter rule {text:?}"))?),
-            "prefix" => Self::Prefix(value.to_string()),
-            other => {
-                bail!("unknown filter rule kind {other:?} in {text:?}; use domain:, glob:, regex: or prefix:")
-            }
-        })
-    }
-
-    fn matches(&self, url: &str, host: &str) -> bool {
-        match self {
-            Self::Domain(domain) => host == domain || host.ends_with(&format!(".{domain}")),
-            Self::Glob(glob) => glob.is_match(url),
-            Self::Regex(regex) => regex.is_match(url),
-            Self::Prefix(prefix) => url.starts_with(prefix.as_str()),
-        }
-    }
-}
-
-/// Which URLs are processed. A URL passes if it matches an allow rule (or
-/// there are none) and matches no deny rule.
-#[derive(Debug, Default)]
-pub struct Filter {
-    allow: Vec<Rule>,
-    deny: Vec<Rule>,
-}
-
-impl Filter {
+/// A filter from tabkeeper's config.
+pub trait FromConfig: Sized {
     /// The config's rules go on its mode's list; `--allow` and `--deny` rules
     /// from the command line are added for this run.
-    pub fn new(config: &FilterConfig, extra_allow: &[String], extra_deny: &[String]) -> Result<Self> {
-        let parse = |rules: &[String]| rules.iter().map(|r| Rule::parse(r)).collect::<Result<Vec<_>>>();
-        let mut filter = Self {
-            allow: parse(extra_allow)?,
-            deny: parse(extra_deny)?,
-        };
-        let configured = parse(&config.rules)?;
-        match config.mode {
+    fn from_config(config: &FilterConfig, extra_allow: &[String], extra_deny: &[String]) -> Result<Self>;
+}
+
+impl FromConfig for Filter {
+    fn from_config(config: &FilterConfig, extra_allow: &[String], extra_deny: &[String]) -> Result<Self> {
+        let mut filter = Filter::default();
+        for rule in extra_allow {
+            filter.push(rule, List::Allow, Source::CommandLine)?;
+        }
+        for rule in extra_deny {
+            filter.push(rule, List::Deny, Source::CommandLine)?;
+        }
+        let list = match config.mode {
             FilterMode::Allow => {
-                if configured.is_empty() {
+                if config.rules.is_empty() {
                     bail!("filter.mode = \"allow\" needs at least one rule in filter.rules");
                 }
-                filter.allow.extend(configured);
+                List::Allow
             }
-            FilterMode::Deny => filter.deny.extend(configured),
+            FilterMode::Deny => List::Deny,
+        };
+        for rule in &config.rules {
+            filter.push(rule, list, Source::Config)?;
         }
         Ok(filter)
-    }
-
-    pub fn allows(&self, url: &str) -> bool {
-        let host = Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-            .unwrap_or_default();
-        (self.allow.is_empty() || self.allow.iter().any(|r| r.matches(url, &host)))
-            && !self.deny.iter().any(|r| r.matches(url, &host))
     }
 }
 
@@ -101,7 +41,7 @@ mod tests {
 
     fn filter(mode: FilterMode, rules: &[&str], allow: &[&str], deny: &[&str]) -> Result<Filter> {
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        Filter::new(
+        Filter::from_config(
             &FilterConfig {
                 mode,
                 rules: strings(rules),
@@ -180,5 +120,108 @@ mod tests {
         assert!(filter(FilterMode::Deny, &["host:example.com"], &[], &[]).is_err());
         assert!(filter(FilterMode::Deny, &["regex:("], &[], &[]).is_err());
         assert!(filter(FilterMode::Deny, &["domain:"], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn a_page_rule_matches_that_page_only() {
+        let f = filter(
+            FilterMode::Deny,
+            &["page:https://Example.com/a?utm_source=x#top"],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(!f.allows("https://example.com/a"));
+        assert!(f.allows("https://example.com/a/b"));
+        assert!(f.allows("https://example.com/"));
+        assert!(Filter::canonical("page:not a page").is_err());
+    }
+
+    #[test]
+    fn keeps_rules_in_one_form_and_adds_rules_kept_in_the_archive() {
+        assert_eq!(
+            Filter::canonical(" domain: *.Bank.Example.com ").unwrap(),
+            "domain:bank.example.com"
+        );
+        assert_eq!(
+            Filter::canonical("page:https://example.com/a#x").unwrap(),
+            "page:https://example.com/a"
+        );
+        let base = filter(
+            FilterMode::Deny,
+            &["domain:bank.example.com"],
+            &[],
+            &["prefix:http://localhost"],
+        )
+        .unwrap();
+        let added = base.with_added(&[
+            ("domain:news.example.com".into(), List::Deny),
+            ("regex:(".into(), List::Deny),
+        ]);
+        assert!(!added.allows("https://news.example.com/a"));
+        assert!(!added.allows("https://bank.example.com/"));
+        assert_eq!(
+            added
+                .entries()
+                .iter()
+                .map(|e| (e.rule.as_str(), e.from))
+                .collect::<Vec<_>>(),
+            [
+                ("prefix:http://localhost", Source::CommandLine),
+                ("domain:bank.example.com", Source::Config),
+                ("domain:news.example.com", Source::Added),
+            ]
+        );
+        // Added again, the earlier added ones go; an allow rule limits to it.
+        let again = added.with_added(&[("domain:other.example.com".into(), List::Allow)]);
+        assert!(again.allows("https://other.example.com/"));
+        assert!(!again.allows("https://example.org/"));
+        assert_eq!(again.entries().len(), 3);
+    }
+
+    #[test]
+    fn domain_rules_are_hosts_and_prefixes_addresses() {
+        assert_eq!(
+            Filter::canonical("domain:.*.Example.com.").unwrap(),
+            "domain:example.com"
+        );
+        assert_eq!(
+            Filter::canonical("domain:bücher.de").unwrap(),
+            "domain:xn--bcher-kva.de"
+        );
+        assert!(Filter::canonical("domain:https://bank.example.com/").is_err());
+        assert!(Filter::canonical("domain:example.com:8080").is_err());
+        assert!(Filter::canonical("prefix:example.com/docs").is_err());
+        let f = filter(FilterMode::Deny, &["domain:bank.example.com"], &[], &[]).unwrap();
+        assert!(
+            !f.allows("https://bank.example.com./account"),
+            "a trailing dot is the same host"
+        );
+    }
+
+    #[test]
+    fn prefix_rules_are_written_as_addresses_are() {
+        assert_eq!(
+            Filter::canonical("prefix:HTTPS://Bank.Example.com:443/Docs").unwrap(),
+            "prefix:https://bank.example.com/Docs"
+        );
+        assert_eq!(
+            Filter::canonical("prefix:https://bücher.de").unwrap(),
+            "prefix:https://xn--bcher-kva.de"
+        );
+        let f = filter(FilterMode::Deny, &["prefix:HTTPS://Bank.Example.com/"], &[], &[]).unwrap();
+        let url = crate::urls::normalize("https://u@bank.example.com./x").unwrap();
+        assert!(
+            !f.allows(&url),
+            "who signs in, case and a trailing dot change nothing"
+        );
+    }
+
+    #[test]
+    fn an_added_allow_rule_it_cant_read_lets_nothing_through() {
+        let base = filter(FilterMode::Deny, &[], &[], &[]).unwrap();
+        let f = base.with_added(&[("future:x".into(), List::Allow), ("regex:(".into(), List::Deny)]);
+        assert!(!f.allows("https://example.com/"));
+        assert_eq!(f.unread(), ["future:x", "regex:("]);
     }
 }

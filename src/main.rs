@@ -5,6 +5,7 @@ mod estimate;
 mod extract;
 mod fetch;
 mod filter;
+use filter::FromConfig as _;
 mod import;
 mod llm;
 mod meanings;
@@ -242,7 +243,10 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(n) = max_tags {
                 config.tags.max_per_page = n as usize;
             }
-            let filter = filter::Filter::new(&config.filter, &allow, &deny)?;
+            let filter = with_added_rules(
+                filter::Filter::from_config(&config.filter, &allow, &deny)?,
+                &cli.out,
+            )?;
             let text =
                 std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
             if dry_run {
@@ -418,7 +422,7 @@ async fn run(cli: Cli) -> Result<()> {
             if tags_later {
                 config.tags.at_import = false;
             }
-            let filter = filter::Filter::new(&config.filter, &allow, &deny)?;
+            let filter = filter::Filter::from_config(&config.filter, &allow, &deny)?;
             server::serve(&cli.out, config, server::ServeOptions { port, lang, filter }).await?;
         }
         Command::ReviseTags { yes, taxonomy } => {
@@ -1165,6 +1169,24 @@ fn finish(db: &Db, out: &Path, config: &Config) -> Result<()> {
         counts.pending
     );
     Ok(())
+}
+
+/// The filter with the rules added by the browser extension, kept in the
+/// archive, if there is one.
+fn with_added_rules(filter: filter::Filter, out: &std::path::Path) -> Result<filter::Filter> {
+    let path = out.join("tabkeeper.db");
+    if !path.exists() {
+        return Ok(filter);
+    }
+    // Read only, as a dry run writes nothing. An archive from before the
+    // lists has none; any other failure stops the import rather than let
+    // pages the lists leave out through.
+    let added = match db::Db::open_read_only(&path)?.added_filter_rules() {
+        Ok(added) => added,
+        Err(err) if format!("{err:#}").contains("no such table: filter_rules") => Vec::new(),
+        Err(err) => return Err(err.context("reading the block and allow lists kept in the archive")),
+    };
+    Ok(filter.with_added(&added))
 }
 
 #[cfg(test)]

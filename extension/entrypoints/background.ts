@@ -1,6 +1,7 @@
 import { browser, type Browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
-import { postPages } from '@/utils/api';
+import { getFilter, postPages } from '@/utils/api';
+import { allowedBy } from '@/utils/matcher';
 import {
   checkWatched,
   closeTabs,
@@ -15,8 +16,8 @@ import {
   WATCH_ALARM,
 } from '@/utils/close';
 import { isReopenTabs, isSendTabs, type CloseWhen, type SendStarted } from '@/utils/messages';
-import { describe, describeClosing, planClosing, readTabs, sendPages } from '@/utils/send';
-import { closePinnedItem, jobItem, loadSettings } from '@/utils/settings';
+import { describe, describeBlocked, describeClosing, isWebPage, planClosing, readTabs, sendPages } from '@/utils/send';
+import { closePinnedItem, jobItem, loadSettings, type Settings } from '@/utils/settings';
 import { readTab } from '@/utils/tabs';
 
 export default defineBackground(() => {
@@ -76,10 +77,22 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
     const sendRef = newSend();
     const settings = await loadSettings();
     const found = await Promise.all(tabIds.map((id) => browser.tabs.get(id).catch(() => undefined)));
-    const tabs = found.filter((tab): tab is Browser.tabs.Tab => tab !== undefined);
-    const { pages, tabs: sent, notWeb } = await readTabs(tabs, readTab, (read, total) =>
-      jobItem.setValue({ state: 'reading', read, total }),
-    );
+    const open = found.filter((tab): tab is Browser.tabs.Tab => tab !== undefined);
+    // The lists as they are now, checked here before any tab is read: a page
+    // they leave out isn't read, and nothing of it is sent. Without lists (an
+    // older tabkeeper), the server checks what it gets.
+    const web = open.filter((tab) => isWebPage(tab.url));
+    const passing = await checkUrls(settings, web.map((tab) => tab.url!));
+    const left = new Set(passing ? web.filter((_, i) => !passing[i]) : []);
+    const tabs = open.filter((tab) => !left.has(tab));
+    const read = await readTabs(tabs, readTab, (done, total) => jobItem.setValue({ state: 'reading', read: done, total }));
+    // Asked again before anything is sent: a rule may have come while the
+    // tabs were read.
+    const again = await checkUrls(settings, read.pages.map((page) => page.url));
+    const pages = read.pages.filter((_, i) => !again || again[i]);
+    const sent = read.tabs.filter((_, i) => !again || again[i]);
+    const { notWeb } = read;
+    const blocked = left.size + read.pages.length - pages.length;
     const received = await sendPages(
       pages,
       (batch) => postPages(settings, batch, tagsLater),
@@ -129,7 +142,7 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
     }
     await jobItem.setValue({
       state: 'done',
-      message: describe(received, notWeb, pages.length) + closing,
+      message: describeBlocked(describe(received, notWeb, pages.length), blocked, pages.length) + closing,
       at: Date.now(),
     });
   } catch (err) {
@@ -140,3 +153,10 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
     });
   }
 }
+
+/** Whether the server's lists, as they are now, let each address through; undefined without lists. */
+async function checkUrls(settings: Settings, urls: string[]): Promise<boolean[] | undefined> {
+  const rules = await getFilter(settings);
+  return rules && allowedBy(rules, urls);
+}
+

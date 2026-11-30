@@ -31,6 +31,39 @@
       </div>
       <p id="result" class="job" role="status"></p>
     </form>
+    <section id="lists" class="lists">
+      <h2>Block and allow lists</h2>
+      <p class="hint">
+        A tab on the block list isn't read or sent, and neither is one off the allow list once that has
+        rules. tabkeeper keeps these lists, so <code>import</code> follows them too. Rules from its config
+        file show here; change those in the file.
+      </p>
+      <p id="lists-status" class="job" role="status"></p>
+      <h3>Block</h3>
+      <ul id="deny" class="rules"></ul>
+      <h3>Allow</h3>
+      <ul id="allow" class="rules"></ul>
+      <label>
+        Find an open tab or domain
+        <input id="find" type="search" spellcheck="false" autocomplete="off" placeholder="Type part of a title, address or domain" />
+      </label>
+      <ul id="found" class="rules found"></ul>
+      <form id="add" class="add">
+        <select id="kind" aria-label="Kind of rule">
+          <option value="domain">Domain</option>
+          <option value="page">Page</option>
+          <option value="prefix">Address starts with</option>
+          <option value="glob">Glob</option>
+          <option value="regex">Regular expression</option>
+        </select>
+        <input id="value" required spellcheck="false" autocomplete="off" placeholder="example.com" aria-label="Rule" />
+        <select id="list" aria-label="List">
+          <option value="deny">Block</option>
+          <option value="allow">Allow</option>
+        </select>
+        <button type="submit">Add</button>
+      </form>
+    </section>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

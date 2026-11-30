@@ -15,9 +15,12 @@
     "zip:firefox": "wxt zip -b firefox",
     "compile": "tsc --noEmit",
     "test": "vitest run",
-    "postinstall": "wxt prepare"
+    "postinstall": "wxt prepare",
+    "wasm": "node scripts/build-wasm.mjs",
+    "pretest": "npm run wasm"
   },
   "devDependencies": {
+    "@types/node": "26.6.11",
     "typescript": "5.9.3",
     "vitest": "4.1.12",
     "wxt": "0.21.5"

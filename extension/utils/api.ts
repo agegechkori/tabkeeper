@@ -1,3 +1,4 @@
+import type { FilterRule, RuleList } from './filter';
 import type { Settings } from './settings';
 
 /** A page as `tabkeeper serve` takes it. Without `html`, the server fetches the page. */
@@ -65,7 +66,15 @@ export interface Status {
 }
 
 /** A problem talking to the server, worded for the person using the extension. */
-export class ServerError extends Error {}
+export class ServerError extends Error {
+  constructor(
+    message: string,
+    /** The server's answer, when it answered with an error. */
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+}
 
 async function request(settings: Settings, path: string, init: RequestInit = {}): Promise<Response> {
   if (!settings.token) {
@@ -94,7 +103,7 @@ async function request(settings: Settings, path: string, init: RequestInit = {})
   }
   if (!response.ok) {
     const text = (await response.text()).slice(0, 300);
-    throw new ServerError(`tabkeeper answered ${response.status}${text ? `: ${text}` : ''}`);
+    throw new ServerError(`tabkeeper answered ${response.status}${text ? `: ${text}` : ''}`, response.status);
   }
   return response;
 }
@@ -134,4 +143,35 @@ export async function getPageStates(settings: Settings, keys: string[]): Promise
     signal: AbortSignal.timeout(ANSWER_WAIT_MS),
   });
   return ((await response.json()) as { pages: PageState[] }).pages;
+}
+
+/** The server's block and allow lists; undefined from a tabkeeper that has none to give. */
+export async function getFilter(settings: Settings): Promise<FilterRule[] | undefined> {
+  try {
+    const response = await request(settings, '/api/filter', { signal: AbortSignal.timeout(ANSWER_WAIT_MS) });
+    return ((await response.json()) as { rules: FilterRule[] }).rules;
+  } catch (err) {
+    if (err instanceof ServerError && err.status === 404) return undefined;
+    throw err;
+  }
+}
+
+async function changeFilter(settings: Settings, path: string, rule: string, list: RuleList): Promise<FilterRule[]> {
+  const response = await request(settings, path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rule, list }),
+    signal: AbortSignal.timeout(ANSWER_WAIT_MS),
+  });
+  return ((await response.json()) as { rules: FilterRule[] }).rules;
+}
+
+/** Adds a rule to a list: the server keeps it, and answers with every rule. */
+export function addFilterRule(settings: Settings, rule: string, list: RuleList): Promise<FilterRule[]> {
+  return changeFilter(settings, '/api/filter', rule, list);
+}
+
+/** Removes a rule added from here; the server answers with every rule. */
+export function removeFilterRule(settings: Settings, rule: string, list: RuleList): Promise<FilterRule[]> {
+  return changeFilter(settings, '/api/filter/remove', rule, list);
 }

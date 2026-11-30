@@ -1,6 +1,9 @@
 import '@/assets/style.css';
-import { getStatus } from '@/utils/api';
-import { closePinnedItem, DEFAULT_SERVER, serverItem, tokenItem, type Settings } from '@/utils/settings';
+import { browser, type Browser } from 'wxt/browser';
+import { addFilterRule, getFilter, getStatus, removeFilterRule } from '@/utils/api';
+import { domainsOf, normalizeUrl, type FilterRule, type RuleList } from '@/utils/filter';
+import { fuzzyFind } from '@/utils/fuzzy';
+import { closePinnedItem, DEFAULT_SERVER, loadSettings, serverItem, tokenItem, type Settings } from '@/utils/settings';
 
 const form = document.querySelector<HTMLFormElement>('#form')!;
 const server = document.querySelector<HTMLInputElement>('#server')!;
@@ -29,7 +32,9 @@ async function test(): Promise<void> {
 form.addEventListener('submit', (event) => {
   event.preventDefault();
   const settings = entered();
-  void Promise.all([serverItem.setValue(settings.server), tokenItem.setValue(settings.token)]).then(test);
+  void Promise.all([serverItem.setValue(settings.server), tokenItem.setValue(settings.token)])
+    .then(test)
+    .then(loadRules);
 });
 document.querySelector('#test')!.addEventListener('click', () => void test());
 
@@ -49,3 +54,172 @@ closePinned.addEventListener('change', () => {
     say("Couldn't save that setting. Try again.", false);
   });
 });
+
+// The block and allow lists, as the server keeps them.
+const listsStatus = document.querySelector<HTMLParagraphElement>('#lists-status')!;
+const lists = { allow: document.querySelector<HTMLUListElement>('#allow')!, deny: document.querySelector<HTMLUListElement>('#deny')! };
+const find = document.querySelector<HTMLInputElement>('#find')!;
+const found = document.querySelector<HTMLUListElement>('#found')!;
+const addForm = document.querySelector<HTMLFormElement>('#add')!;
+const kind = document.querySelector<HTMLSelectElement>('#kind')!;
+const value = document.querySelector<HTMLInputElement>('#value')!;
+const list = document.querySelector<HTMLSelectElement>('#list')!;
+let rules: FilterRule[] = [];
+
+function listsSay(text: string, ok: boolean): void {
+  listsStatus.textContent = text;
+  listsStatus.className = text ? `job ${ok ? 'done' : 'error'}` : 'job';
+}
+
+const FROM: Record<FilterRule['from'], string> = {
+  config: 'config file',
+  command_line: 'command line',
+  added: 'added here',
+};
+
+function item(what: string, detail: string | undefined, ...buttons: [string, () => void][]): HTMLLIElement {
+  const li = document.createElement('li');
+  const text = document.createElement('span');
+  text.className = 'what';
+  text.textContent = what;
+  if (detail) {
+    const small = document.createElement('small');
+    small.textContent = detail;
+    text.append(small);
+  }
+  li.append(text);
+  for (const [label, act] of buttons) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary';
+    button.textContent = label;
+    button.addEventListener('click', act);
+    li.append(button);
+  }
+  return li;
+}
+
+function showRules(): void {
+  for (const name of ['allow', 'deny'] as const) {
+    const mine = rules.filter((r) => r.list === name);
+    const items = mine.map((r) => {
+      if (r.from !== 'added') {
+        const li = item(r.rule, undefined);
+        const from = document.createElement('span');
+        from.className = 'from';
+        from.textContent = FROM[r.from];
+        li.append(from);
+        return li;
+      }
+      return item(r.rule, undefined, ['Remove', () => void change(r.rule, name, false)]);
+    });
+    if (items.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'empty';
+      empty.textContent = name === 'allow' ? 'None: every page not blocked is sent.' : 'None.';
+      items.push(empty);
+    }
+    lists[name].replaceChildren(...items);
+  }
+}
+
+async function loadRules(): Promise<void> {
+  try {
+    const got = await getFilter(await loadSettings());
+    if (!got) {
+      listsSay('This tabkeeper keeps no lists: update it to use them.', false);
+      return;
+    }
+    rules = got;
+    listsSay('', true);
+    showRules();
+  } catch (err) {
+    listsSay(err instanceof Error ? err.message : String(err), false);
+  }
+}
+
+/** Changes the lists; says whether it did. The first allow rule asks first: it limits what's sent. */
+async function change(rule: string, to: RuleList, add: boolean): Promise<boolean> {
+  if (add && to === 'allow' && !rules.some((r) => r.list === 'allow')) {
+    const sure = confirm(
+      `Allow only ${rule}? With an allow rule, only pages matching an allow rule are sent or imported, and blocking still wins over allowing.`,
+    );
+    if (!sure) return false;
+  }
+  try {
+    const settings = await loadSettings();
+    rules = await (add ? addFilterRule(settings, rule, to) : removeFilterRule(settings, rule, to));
+    listsSay(`${add ? 'Added' : 'Removed'} ${rule} ${add ? 'to' : 'from'} the ${to === 'deny' ? 'block' : 'allow'} list.`, true);
+    showRules();
+    return true;
+  } catch (err) {
+    listsSay(err instanceof Error ? err.message : String(err), false);
+    return false;
+  }
+}
+
+addForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const text = value.value.trim();
+  if (!text) return;
+  void change(`${kind.value}:${text}`, list.value as RuleList, true).then((done) => {
+    if (done) value.value = '';
+  });
+});
+
+// The open tabs and their domains, to find one to add.
+interface Candidate {
+  label: string;
+  detail?: string;
+  rule: string;
+  key: string;
+}
+let candidates: Candidate[] = [];
+
+async function loadCandidates(): Promise<void> {
+  const tabs = await browser.tabs.query({}).catch((): Browser.tabs.Tab[] => []);
+  const pages = new Map<string, Candidate>();
+  const domains = new Map<string, Candidate>();
+  for (const tab of tabs) {
+    const url = tab.url ? normalizeUrl(tab.url) : undefined;
+    if (!url) continue;
+    const title = tab.title?.trim() || url;
+    pages.set(url, { label: title, detail: url, rule: `page:${url}`, key: `${title} ${url}` });
+    for (const domain of domainsOf(new URL(url).hostname)) {
+      domains.set(domain, { label: domain, detail: 'Domain, with its subdomains', rule: `domain:${domain}`, key: domain });
+    }
+  }
+  candidates = [...domains.values(), ...pages.values()];
+}
+
+function showFound(): void {
+  const query = find.value.trim();
+  if (!query) {
+    found.replaceChildren();
+    return;
+  }
+  const best = fuzzyFind(query, candidates, (c) => c.key, 12);
+  found.replaceChildren(
+    ...best.map((c) =>
+      item(
+        c.label,
+        c.detail,
+        ['Block', () => void change(c.rule, 'deny', true)],
+        ['Allow', () => void change(c.rule, 'allow', true)],
+      ),
+    ),
+  );
+  if (best.length === 0) {
+    const none = document.createElement('li');
+    none.className = 'empty';
+    none.textContent = 'No open tab or domain matches.';
+    found.replaceChildren(none);
+  }
+}
+
+find.addEventListener('focus', () => void loadCandidates().then(showFound));
+find.addEventListener('input', showFound);
+kind.addEventListener('change', () => {
+  value.placeholder = { domain: 'example.com', page: 'https://example.com/a/page', prefix: 'https://example.com/docs/', glob: 'https://*.example.com/*', regex: '^https://example\\.com/' }[kind.value] ?? '';
+});
+void loadRules();

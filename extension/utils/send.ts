@@ -257,6 +257,13 @@ export async function sendPages(
 
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
+/** What `describe` said, and how many tabs the block and allow lists kept from being read or sent. */
+export function describeBlocked(said: string, blocked: number, sent: number): string {
+  if (blocked === 0) return said;
+  const skipped = `${count(blocked, 'tab', 'tabs')} left out by your block and allow lists, not read or sent`;
+  return sent === 0 ? `Nothing sent: ${skipped}.` : `${said} ${skipped.charAt(0).toUpperCase()}${skipped.slice(1)}.`;
+}
+
 /** What happened to the tabs, in a sentence. */
 export function describe(received: Received, notWeb: number, sent: number): string {
   if (sent === 0) {

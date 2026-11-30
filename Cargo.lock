@@ -2129,11 +2129,24 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tabkeeper-filter",
  "tempfile",
  "tokio",
  "toml",
  "url",
  "whatlang",
+]
+
+[[package]]
+name = "tabkeeper-filter"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "globset",
+ "regex",
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

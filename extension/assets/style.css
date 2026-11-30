@@ -216,3 +216,82 @@ input {
 code {
   font-size: 12px;
 }
+
+.lists {
+  margin-top: 24px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.lists h2 {
+  font-size: 15px;
+  margin: 8px 0 4px;
+}
+
+.lists h3 {
+  font-size: 13px;
+  margin: 14px 0 4px;
+}
+
+.hint {
+  color: var(--muted);
+  margin: 0 0 8px;
+}
+
+ul.rules {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+}
+
+ul.rules li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+ul.rules .what {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+ul.rules .what small {
+  display: block;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+ul.rules .from {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+ul.rules .empty {
+  color: var(--muted);
+  border-bottom: none;
+}
+
+ul.rules button {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+form.add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+form.add input {
+  flex: 1;
+  min-width: 160px;
+}
+
