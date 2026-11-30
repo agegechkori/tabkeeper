@@ -87,10 +87,12 @@ max_depth = 3
 [filter]
 # "deny": skip URLs matching any rule. "allow": process only URLs matching a
 # rule. Browser-internal and local URLs (chrome://, about:, file://) are
-# always skipped. --allow and --deny add rules for one run.
+# always skipped. --allow and --deny add rules for one run; the browser
+# extension's settings add rules kept in the archive.
 mode = "deny"
 rules = [
   # "domain:bank.example.com",          # the domain and its subdomains
+  # "page:https://example.com/private",  # that page only
   # "glob:https://*.corp.internal/*",
   # "regex:^https://mail\\.google\\.com/",
   # "prefix:http://localhost",

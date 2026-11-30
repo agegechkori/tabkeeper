@@ -3,3 +3,5 @@ node_modules
 .wxt
 stats.html
 web-ext.config.ts
+# Built from ../filter by `npm run wasm` and before every build
+public/filter.wasm

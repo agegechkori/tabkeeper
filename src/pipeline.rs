@@ -91,6 +91,9 @@ enum Outcome {
     FailedAndStop(&'static str, String, anyhow::Error),
     /// Not saved: the page waits again, to be read anew (`SaveGate`).
     Waits,
+    /// Not read further nor saved: a rule added during the run leaves it out
+    /// (`SaveGate::wanted`).
+    LeftOut,
 }
 
 /// Limits how many pages are fetched from one domain at the same time.
@@ -150,6 +153,12 @@ pub trait SaveGate {
     fn try_save(&self, url: &str, save: &mut dyn FnMut() -> Result<()>) -> Option<Result<bool>>;
     /// Waits until the gate's lock may be free.
     fn wait(&self);
+    /// Whether a page at this address may still be read and archived: false
+    /// once a rule added during the run leaves it out. Asked before a page
+    /// is fetched, and of the address its fetch ended at.
+    fn wanted(&self, _url: &str) -> bool {
+        true
+    }
 }
 
 /// Where and how a page's note is written as soon as the page is saved
@@ -290,6 +299,7 @@ pub async fn process_pending<F: Fetcher, L: Llm>(
                         "again        {}: the browser sent a newer copy meanwhile",
                         page.url
                     ),
+                    Outcome::LeftOut => format!("left out     {}: by a rule added during the run", page.url),
                 };
                 progress.line(&line);
                 progress.advance(format!(
@@ -446,6 +456,10 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
 
     /// `Err` is only for problems that affect every page.
     async fn try_process(&self, page: &PendingPage) -> Result<Outcome> {
+        let wanted = |url: &str| self.saving.is_none_or(|gate| gate.wanted(url));
+        if !wanted(&page.url) {
+            return Ok(Outcome::LeftOut);
+        }
         let fetched = {
             let _permit = self.domains.acquire(&page.url).await;
             let started = std::time::Instant::now();
@@ -474,6 +488,12 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
             }
         };
 
+        // A redirect may end at an address the rules leave out.
+        if !crate::urls::normalize(&fetched.final_url).is_ok_and(|url| wanted(&url))
+            && fetched.final_url != page.url
+        {
+            return Ok(Outcome::LeftOut);
+        }
         let extracted = extract(&fetched.html, &fetched.final_url, self.config.llm.max_input_chars);
         // The page's own title, as the tab shows it: the one saved with the
         // link if there is one, else the HTML <title>.
@@ -827,6 +847,7 @@ mod tests {
 
     use super::*;
     use crate::fetch::{FetchError, FetchErrorKind, FetchedPage};
+    use crate::filter::FromConfig;
     use crate::llm::PageTag;
 
     struct FakeFetcher;
@@ -1427,7 +1448,7 @@ mod tests {
             mode: crate::config::FilterMode::Deny,
             rules: vec!["domain:example.com".into()],
         };
-        let filter = Filter::new(&config, &[], &[]).unwrap();
+        let filter = Filter::from_config(&config, &[], &[]).unwrap();
         let stats = process_pending(
             &mut db,
             &FakeFetcher,

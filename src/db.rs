@@ -8,7 +8,7 @@ use crate::tags::TagRow;
 mod review;
 pub use review::{AnalyzedPage, PageTags, SplitPart, TagChange, TagInfo};
 
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 12;
 
 /// Added in version 6: the tag review.
 const REVIEW_TABLES: &str = "
@@ -58,6 +58,16 @@ const REVIEW_TOPICS_COLUMN: &str = "ALTER TABLE pages ADD COLUMN review_topics T
 /// for when the page is tried again. Count pages waiting for tags with status
 /// 'done'.
 const TAGS_PENDING_COLUMN: &str = "ALTER TABLE pages ADD COLUMN tags_pending INTEGER NOT NULL DEFAULT 0;";
+
+/// Added in version 12: URL filter rules added after the config's, by the
+/// browser extension (`filter::Source::Added`).
+const FILTER_RULES_TABLE: &str = "
+CREATE TABLE filter_rules (
+    rule     TEXT NOT NULL,
+    list     TEXT NOT NULL CHECK (list IN ('allow', 'deny')),
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (rule, list)
+);";
 
 /// Added in version 5: the page's own title, as in the browser tab or its
 /// HTML <title>, shown next to the model's title.
@@ -277,7 +287,7 @@ impl Db {
         let mut version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version == 0 {
             conn.execute_batch(&format!(
-                "BEGIN; {PAGES_TABLE} {PAGE_TITLE_COLUMN} {SCHEMA} {TREE_COLUMN} {PAGE_TAG_POSITION_COLUMN} {RUNS_TABLE} {REVIEW_TABLES} {REVISION_REVIEW_COLUMN} {REVIEW_TOPICS_COLUMN} {TAGS_PENDING_COLUMN} COMMIT;"
+                "BEGIN; {PAGES_TABLE} {PAGE_TITLE_COLUMN} {SCHEMA} {TREE_COLUMN} {PAGE_TAG_POSITION_COLUMN} {RUNS_TABLE} {REVIEW_TABLES} {REVISION_REVIEW_COLUMN} {REVIEW_TOPICS_COLUMN} {TAGS_PENDING_COLUMN} {FILTER_RULES_TABLE} COMMIT;"
             ))?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             version = SCHEMA_VERSION;
@@ -343,6 +353,12 @@ impl Db {
             ))?;
             version = 11;
         }
+        if version == 11 {
+            conn.execute_batch(&format!(
+                "BEGIN; {FILTER_RULES_TABLE} PRAGMA user_version = 12; COMMIT;"
+            ))?;
+            version = 12;
+        }
         if version != SCHEMA_VERSION {
             bail!(
                 "database schema version {version} is newer than this tabkeeper supports ({SCHEMA_VERSION})"
@@ -398,6 +414,50 @@ impl Db {
             params![url, later],
         )?;
         Ok(())
+    }
+
+    /// The filter rules added after the config's, oldest first.
+    pub fn added_filter_rules(&self) -> Result<Vec<(String, crate::filter::List)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rule, list FROM filter_rules ORDER BY added_at, rowid")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut rules = Vec::new();
+        for row in rows {
+            let (rule, list) = row?;
+            let list = if list == "allow" {
+                crate::filter::List::Allow
+            } else {
+                crate::filter::List::Deny
+            };
+            rules.push((rule, list));
+        }
+        Ok(rules)
+    }
+
+    /// Keeps a filter rule; false if it was kept already.
+    pub fn add_filter_rule(&self, rule: &str, list: crate::filter::List) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO filter_rules (rule, list, added_at) VALUES (?1, ?2, ?3)",
+            params![rule, list.as_str(), now()],
+        )? == 1)
+    }
+
+    /// Forgets a page that is still waiting, as a filter rule now leaves it
+    /// out; false if it wasn't waiting.
+    pub fn forget_pending_page(&self, url: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM pages WHERE url = ?1 AND status = 'pending'", [url])?
+            == 1)
+    }
+
+    /// Forgets a kept filter rule; false if it wasn't kept.
+    pub fn remove_filter_rule(&self, rule: &str, list: crate::filter::List) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM filter_rules WHERE rule = ?1 AND list = ?2",
+            params![rule, list.as_str()],
+        )? == 1)
     }
 
     /// Begins a write transaction on this connection at once (IMMEDIATE),
@@ -898,6 +958,12 @@ impl Db {
             Ok((key, usize::try_from(n)?))
         })
         .collect()
+    }
+
+    /// Runs a statement, for a test to set up a page as it needs.
+    #[cfg(test)]
+    pub fn conn_execute_for_tests(&self, sql: &str) -> Result<usize> {
+        Ok(self.conn.execute(sql, [])?)
     }
 
     #[cfg(test)]

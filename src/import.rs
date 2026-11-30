@@ -57,6 +57,7 @@ pub fn import_url_list(db: &Db, text: &str, filter: &Filter) -> anyhow::Result<I
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::FromConfig;
 
     #[test]
     fn parses_lines() {
@@ -75,7 +76,7 @@ mod tests {
             mode: crate::config::FilterMode::Deny,
             rules: vec!["domain:bank.example.com".into()],
         };
-        let filter = Filter::new(&config, &[], &[]).unwrap();
+        let filter = Filter::from_config(&config, &[], &[]).unwrap();
         let stats = import_url_list(&db, text, &filter).unwrap();
         assert_eq!(
             stats,

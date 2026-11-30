@@ -24,7 +24,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -40,7 +40,7 @@ use tokio::sync::Notify;
 use crate::config::Config;
 use crate::db::Db;
 use crate::fetch::{self, CapturedFetcher, FetchedPage, Fetcher};
-use crate::filter::Filter;
+use crate::filter::{Filter, List};
 use crate::llm::{LangMode, Llm};
 use crate::pipeline::{self, Stop};
 use crate::render;
@@ -76,7 +76,10 @@ struct Shared {
     captures: PathBuf,
     /// The archive's notes, to tell whether a page's note is written.
     notes: PathBuf,
-    filter: Filter,
+    /// The config's and command line's rules, without those added later.
+    base_filter: Filter,
+    /// Those and the rules added later (`/api/filter`), kept in the archive.
+    filter: RwLock<Arc<Filter>>,
     /// Pages are tagged as they're archived unless a request asks for
     /// summaries only; false after `serve --tags-later` or with
     /// `tags.at_import = false`.
@@ -203,13 +206,16 @@ pub async fn serve(out: &Path, config: Config, options: ServeOptions) -> Result<
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let token = load_or_create_token(&out.join(TOKEN_FILE))?;
     let db_path = out.join("tabkeeper.db");
+    let db = Db::open(&db_path)?;
+    let added = filter.with_added(&db.added_filter_rules()?);
     let shared = Arc::new(Shared {
         token,
         port,
-        db: Mutex::new(Db::open(&db_path)?),
+        db: Mutex::new(db),
         captures: out.join(CAPTURES_DIR),
         notes: out.join(render::NOTES_DIR),
-        filter,
+        base_filter: filter,
+        filter: RwLock::new(Arc::new(added)),
         tags_at_import: config.tags.at_import,
         arrived: Notify::new(),
         worker: Mutex::default(),
@@ -276,6 +282,8 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/api/status", get(status))
         .route("/api/pages", post(receive))
         .route("/api/pages/status", post(page_states))
+        .route("/api/filter", get(filter_rules).post(add_filter_rule))
+        .route("/api/filter/remove", post(remove_filter_rule))
         .route_layer(middleware::from_fn_with_state(Arc::clone(&shared), guard))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(shared)
@@ -433,6 +441,86 @@ async fn receive(State(shared): State<Arc<Shared>>, Json(request): Json<PagesReq
     }
 }
 
+/// The filter as it is now: the config's rules and those added since.
+fn current_filter(shared: &Shared) -> Arc<Filter> {
+    Arc::clone(&shared.filter.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// `GET /api/filter`: every rule, with its list (allow or deny) and where it
+/// comes from (config, command_line or added).
+async fn filter_rules(State(shared): State<Arc<Shared>>) -> Response {
+    Json(serde_json::json!({ "rules": current_filter(&shared).entries() })).into_response()
+}
+
+#[derive(Deserialize)]
+struct RuleRequest {
+    rule: String,
+    list: List,
+}
+
+/// `POST /api/filter` with `{"rule": "domain:example.com", "list": "deny"}`:
+/// keeps the rule in the archive, and answers as `GET /api/filter` does.
+async fn add_filter_rule(State(shared): State<Arc<Shared>>, Json(request): Json<RuleRequest>) -> Response {
+    change_filter(shared, request, true).await
+}
+
+/// `POST /api/filter/remove`: forgets a rule added before. Rules of the
+/// config or the command line stay.
+async fn remove_filter_rule(State(shared): State<Arc<Shared>>, Json(request): Json<RuleRequest>) -> Response {
+    change_filter(shared, request, false).await
+}
+
+async fn change_filter(shared: Arc<Shared>, request: RuleRequest, add: bool) -> Response {
+    let rule = match Filter::canonical(&request.rule) {
+        Ok(rule) => rule,
+        Err(err) => return (StatusCode::BAD_REQUEST, format!("{err:#}")).into_response(),
+    };
+    let changing = Arc::clone(&shared);
+    let changed = tokio::task::spawn_blocking(move || {
+        // Under the HTTP side's lock, so changes don't cross.
+        let db = lock(&changing.db);
+        let list = request.list;
+        // One transaction: the rule and what it leaves out go in together.
+        let forgotten = db.in_transaction(|| {
+            if !add {
+                db.remove_filter_rule(&rule, list)?;
+                return Ok(Vec::new());
+            }
+            db.add_filter_rule(&rule, list)?;
+            if list == List::Allow {
+                // Pages it holds back wait, as for a rule in the config.
+                return Ok(Vec::new());
+            }
+            // A block rule: nothing of the pages it covers is read or kept.
+            // Waiting ones go, and failed or unreachable ones lose the
+            // browser's copy.
+            let blocks = Filter::default().with_added(&[(rule.clone(), List::Deny)]);
+            let mut forgotten = Vec::new();
+            for url in db.urls_that_may_read_a_copy()? {
+                if !blocks.allows(&url) {
+                    db.forget_pending_page(&url)?;
+                    forgotten.push(url);
+                }
+            }
+            Ok(forgotten)
+        })?;
+        for url in forgotten {
+            let _ = std::fs::remove_file(fetch::saved_path(&changing.captures, &url));
+        }
+        let filter = changing.base_filter.with_added(&db.added_filter_rules()?);
+        *changing.filter.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(filter);
+        // Pages the old lists held back may go through now.
+        changing.arrived.notify_one();
+        anyhow::Ok(())
+    })
+    .await;
+    match changed {
+        Ok(Ok(())) => filter_rules(State(shared)).await,
+        Ok(Err(err)) => internal(&err),
+        Err(err) => internal(&err.into()),
+    }
+}
+
 fn internal(err: &anyhow::Error) -> Response {
     eprintln!("error: {err:#}");
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")).into_response()
@@ -517,6 +605,7 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
     let urls: Vec<_> = request.pages.iter().map(|page| normalize(&page.url)).collect();
     // Each page is handled once, from the first tab that sent its HTML, or
     // its first tab if none did; its other tabs are repeats of that one.
+    let filter = current_filter(shared);
     let mut chosen: HashMap<&str, usize> = HashMap::new();
     for (i, url) in urls.iter().enumerate() {
         let Ok(url) = url else { continue };
@@ -551,7 +640,7 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
             outcomes.push(None);
             continue;
         }
-        if !shared.filter.allows(&url) {
+        if !filter.allows(&url) {
             received.filtered += 1;
             outcomes.push(Some(PageOutcome::not_kept("filtered", None)));
             continue;
@@ -724,10 +813,12 @@ async fn run_once<F: Fetcher, L: Llm>(
     // stopped: each page is read again.
     fetcher.forget_reads();
     let gate = NewerCopies { shared, fetcher };
+    // The rules as this run starts; one added meanwhile applies from the next.
+    let filter = current_filter(shared);
     let options = pipeline::RunOptions {
         config,
         lang,
-        filter: &shared.filter,
+        filter: &filter,
         limit: None,
         budget: pipeline::Budget::default(),
         progress_to_stderr: true,
@@ -801,11 +892,19 @@ impl<F: Fetcher> pipeline::SaveGate for NewerCopies<'_, F> {
             self.shared.arrived.notify_one();
             return Some(Ok(false));
         }
+        // Left out by a rule added since the run started: not archived.
+        if !current_filter(self.shared).allows(url) {
+            return Some(Ok(false));
+        }
         Some(save().map(|()| true))
     }
 
     fn wait(&self) {
         drop(lock(&self.shared.db));
+    }
+
+    fn wanted(&self, url: &str) -> bool {
+        current_filter(self.shared).allows(url)
     }
 }
 
@@ -895,6 +994,7 @@ mod tests {
 
     use super::*;
     use crate::fetch::{CapturedFetcher, FetchError, FetchErrorKind};
+    use crate::filter::FromConfig;
     use crate::llm::{PageSummary, PageTag, SummaryRequest};
 
     const TOKEN: &str = "secret";
@@ -911,7 +1011,8 @@ mod tests {
             db: Mutex::new(Db::open(&dir.join("tabkeeper.db")).unwrap()),
             captures: dir.join(CAPTURES_DIR),
             notes: dir.join(render::NOTES_DIR),
-            filter: Filter::new(&rules, &[], &[]).unwrap(),
+            base_filter: Filter::from_config(&rules, &[], &[]).unwrap(),
+            filter: RwLock::new(Arc::new(Filter::from_config(&rules, &[], &[]).unwrap())),
             tags_at_import: true,
             arrived: Notify::new(),
             worker: Mutex::default(),
@@ -1319,7 +1420,7 @@ mod tests {
         let options = pipeline::RunOptions {
             config: &config,
             lang: &LangMode::English,
-            filter: &shared.filter,
+            filter: &current_filter(&shared),
             limit: None,
             budget: pipeline::Budget::default(),
             progress_to_stderr: false,
@@ -1750,6 +1851,168 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "it didn't wait for the lock"
         );
+    }
+
+    async fn rules_after(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    fn rule(rule: &str, list: List) -> Json<RuleRequest> {
+        Json(RuleRequest {
+            rule: rule.into(),
+            list,
+        })
+    }
+
+    #[tokio::test]
+    async fn an_allow_rule_keeps_waiting_pages_and_a_block_rule_drops_failed_pages_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(shared(dir.path(), 7343));
+        send(&shared, vec![page("https://a.example/", Some("<p>A</p>"))]);
+        send(&shared, vec![page("https://b.example/", Some("<p>B</p>"))]);
+        add_filter_rule(
+            State(Arc::clone(&shared)),
+            rule("domain:other.example", List::Allow),
+        )
+        .await;
+        assert_eq!(
+            captures(&shared),
+            2,
+            "an allow rule holds pages back, and forgets nothing"
+        );
+        assert_eq!(
+            lock(&shared.db)
+                .page_status("https://a.example/")
+                .unwrap()
+                .as_deref(),
+            Some("pending")
+        );
+        // b fails, keeping its copy for a retry; then a rule blocks it.
+        run_with(&shared, dir.path(), &Offline::default()).await;
+        let b_copy = fetch::saved_path(&shared.captures, "https://b.example/");
+        lock(&shared.db)
+            .conn_execute_for_tests("UPDATE pages SET status = 'failed' WHERE url = 'https://b.example/'")
+            .unwrap();
+        assert!(b_copy.exists());
+        add_filter_rule(State(Arc::clone(&shared)), rule("domain:b.example", List::Deny)).await;
+        assert!(!b_copy.exists(), "nothing of a blocked page is kept");
+    }
+
+    /// Before its first page, a rule comes that blocks the next one.
+    struct BlocksAsItReads<'a> {
+        shared: &'a Arc<Shared>,
+    }
+
+    impl Fetcher for &BlocksAsItReads<'_> {
+        async fn fetch(&self, url: &str) -> Result<FetchedPage, FetchError> {
+            if url.contains("a.example") {
+                add_filter_rule(
+                    State(Arc::clone(self.shared)),
+                    rule("domain:b.example", List::Deny),
+                )
+                .await;
+            }
+            assert!(
+                !url.contains("b.example"),
+                "a page blocked during the run isn't fetched"
+            );
+            Ok(FetchedPage {
+                final_url: url.into(),
+                html: "<p>Text</p>".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_blocked_during_a_run_is_not_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(shared(dir.path(), 7343));
+        send(
+            &shared,
+            vec![page("https://a.example/", None), page("https://b.example/", None)],
+        );
+        let fetcher = BlocksAsItReads { shared: &shared };
+        let stats = run_with(&shared, dir.path(), &fetcher).await;
+        assert_eq!(stats.done, 1);
+    }
+
+    #[tokio::test]
+    async fn rules_added_by_the_extension_filter_pages_are_kept_and_can_go_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(shared(dir.path(), 7343));
+        // Sent before the rule: it waits, with the browser's copy.
+        assert_eq!(
+            send(
+                &shared,
+                vec![page("https://news.example.com/b", Some("<p>B</p>"))]
+            )
+            .added,
+            1
+        );
+        assert_eq!(captures(&shared), 1);
+        let (status, body) = rules_after(
+            add_filter_rule(
+                State(Arc::clone(&shared)),
+                rule(" domain: News.Example.com ", List::Deny),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(captures(&shared), 0, "the waiting page goes, with its copy");
+        assert_eq!(
+            lock(&shared.db)
+                .page_status("https://news.example.com/b")
+                .unwrap(),
+            None
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["rules"],
+            serde_json::json!([
+                {"rule": "domain:bank.example.com", "list": "deny", "from": "config"},
+                {"rule": "domain:news.example.com", "list": "deny", "from": "added"},
+            ])
+        );
+        let received = send(
+            &shared,
+            vec![page("https://news.example.com/a", Some("<p>A</p>"))],
+        );
+        assert_eq!(received.filtered, 1);
+        assert_eq!(captures(&shared), 0, "nothing of it is kept");
+        // Kept in the archive: a server that starts again has it.
+        assert_eq!(
+            lock(&shared.db).added_filter_rules().unwrap(),
+            [("domain:news.example.com".to_string(), List::Deny)]
+        );
+        // A config rule stays; an added one goes.
+        remove_filter_rule(
+            State(Arc::clone(&shared)),
+            rule("domain:bank.example.com", List::Deny),
+        )
+        .await;
+        let (_, body) = rules_after(
+            remove_filter_rule(
+                State(Arc::clone(&shared)),
+                rule("domain:news.example.com", List::Deny),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            send(&shared, vec![page("https://news.example.com/a", None)]).filtered,
+            0
+        );
+        let (status, _) =
+            rules_after(add_filter_rule(State(shared), rule("regex:(", List::Allow)).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[test]
