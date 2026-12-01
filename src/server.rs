@@ -60,11 +60,40 @@ const RETRY_AFTER_ERROR: Duration = Duration::from_secs(120);
 /// How much older than its page's save a note may look and still count as
 /// written after it (`note_written`).
 const NOTE_TIME_LEEWAY: Duration = Duration::from_secs(5);
+/// How often the server looks whether its config file changed.
+const CONFIG_CHECK: Duration = Duration::from_secs(2);
+/// After the file changes, how long it's left to settle before it's read,
+/// as an editor may write it in steps.
+const CONFIG_SETTLE: Duration = Duration::from_millis(300);
+
+/// Reads the config file's contents, with the command line's settings over
+/// them: the config and the filter of its and the command line's rules.
+pub type LoadConfig = Box<dyn Fn(&[u8]) -> Result<(Config, Filter)> + Send + Sync>;
+
+/// The config file `serve` watches, and how to read it.
+pub struct WatchConfig {
+    pub path: PathBuf,
+    /// What the file held when the server's settings were read from it;
+    /// None if there was none.
+    pub seen: Option<Vec<u8>>,
+    pub load: LoadConfig,
+}
 
 pub struct ServeOptions {
     pub port: u16,
     pub lang: LangMode,
     pub filter: Filter,
+    /// The config file, read again when it changes.
+    pub watch: Option<WatchConfig>,
+}
+
+/// The settings the server works with; a changed config file replaces them.
+struct Settings {
+    config: Config,
+    /// The config's and command line's rules, without those added later.
+    base_filter: Filter,
+    /// Counts the config files read; the worker starts anew when it changes.
+    version: u64,
 }
 
 /// What the HTTP side and the worker share.
@@ -76,14 +105,10 @@ struct Shared {
     captures: PathBuf,
     /// The archive's notes, to tell whether a page's note is written.
     notes: PathBuf,
-    /// The config's and command line's rules, without those added later.
-    base_filter: Filter,
+    /// The config, and its and the command line's rules.
+    settings: RwLock<Arc<Settings>>,
     /// Those and the rules added later (`/api/filter`), kept in the archive.
     filter: RwLock<Arc<Filter>>,
-    /// Pages are tagged as they're archived unless a request asks for
-    /// summaries only; false after `serve --tags-later` or with
-    /// `tags.at_import = false`.
-    tags_at_import: bool,
     /// Wakes the worker when pages arrive.
     arrived: Notify,
     worker: Mutex<WorkerStatus>,
@@ -204,7 +229,12 @@ struct Status {
 
 /// Runs the server until Ctrl-C.
 pub async fn serve(out: &Path, config: Config, options: ServeOptions) -> Result<()> {
-    let ServeOptions { port, lang, filter } = options;
+    let ServeOptions {
+        port,
+        lang,
+        filter,
+        watch,
+    } = options;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let token = load_or_create_token(&out.join(TOKEN_FILE))?;
     let db_path = out.join("tabkeeper.db");
@@ -216,9 +246,12 @@ pub async fn serve(out: &Path, config: Config, options: ServeOptions) -> Result<
         db: Mutex::new(db),
         captures: out.join(CAPTURES_DIR),
         notes: out.join(render::NOTES_DIR),
-        base_filter: filter,
         filter: RwLock::new(Arc::new(added)),
-        tags_at_import: config.tags.at_import,
+        settings: RwLock::new(Arc::new(Settings {
+            config: config.clone(),
+            base_filter: filter,
+            version: 0,
+        })),
         arrived: Notify::new(),
         worker: Mutex::default(),
     });
@@ -246,6 +279,13 @@ pub async fn serve(out: &Path, config: Config, options: ServeOptions) -> Result<
     println!(
         "The tags aren't reviewed here: run `tabkeeper revise-tags` for that. Ctrl-C stops the server; pages still waiting are processed when it starts again."
     );
+    if let Some(watch) = watch {
+        println!(
+            "Changes to {} are read as soon as it's saved: block and allow rules apply at once, the rest from the next pages. The port and the archive stay as started.",
+            watch.path.display()
+        );
+        tokio::spawn(watch_config(Arc::clone(&shared), watch));
+    }
 
     // The pipeline runs its pages on one thread, so the worker gets a thread
     // and a runtime of its own.
@@ -258,7 +298,7 @@ pub async fn serve(out: &Path, config: Config, options: ServeOptions) -> Result<
                 .enable_all()
                 .build()
                 .context("starting the worker")
-                .and_then(|runtime| runtime.block_on(start_worker(&worker, &out_dir, &config, &lang)));
+                .and_then(|runtime| runtime.block_on(start_worker(&worker, &out_dir, &lang)));
             if let Err(err) = started {
                 eprintln!("error: the worker stopped: {err:#}");
                 lock(&worker.worker).error = Some(format!("the worker stopped: {err:#}"));
@@ -348,7 +388,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
                 failed: counts.failed,
                 unreachable: counts.unreachable,
                 waiting_for_tags,
-                tags_at_import: shared.tags_at_import,
+                tags_at_import: settings(&shared).config.tags.at_import,
                 working: worker.working,
                 error: worker.error,
             })
@@ -509,7 +549,9 @@ async fn change_filter(shared: Arc<Shared>, request: RuleRequest, add: bool) -> 
         for url in forgotten {
             let _ = std::fs::remove_file(fetch::saved_path(&changing.captures, &url));
         }
-        let filter = changing.base_filter.with_added(&db.added_filter_rules()?);
+        let filter = settings(&changing)
+            .base_filter
+            .with_added(&db.added_filter_rules()?);
         *changing.filter.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(filter);
         // Pages the old lists held back may go through now.
         changing.arrived.notify_one();
@@ -604,7 +646,7 @@ fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
 /// whether its copy was kept.
 fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Received, Vec<Waiting>)> {
     let mut received = Received {
-        tags_later: request.tags_later.unwrap_or(false) || !shared.tags_at_import,
+        tags_later: request.tags_later.unwrap_or(false) || !settings(shared).config.tags.at_import,
         ..Received::default()
     };
     let mut waiting = Vec::new();
@@ -749,22 +791,168 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
     Ok((received, waiting))
 }
 
-async fn start_worker(shared: &Shared, out: &Path, config: &Config, lang: &LangMode) -> Result<()> {
+async fn start_worker(shared: &Shared, out: &Path, lang: &LangMode) -> Result<()> {
     let mut db = Db::open(&out.join("tabkeeper.db"))?;
-    let fetcher = fetch::CapturedFetcher::recording(
-        fetch::CachedFetcher::new(
-            fetch::HttpFetcher::new(&config.fetch)?,
-            std::env::var_os(fetch::PAGE_CACHE_VAR).map(Into::into),
-        ),
-        shared.captures.clone(),
-    );
-    let llm = crate::llm::OpenAiCompatible::new(&config.llm)?;
-    work(shared, &mut db, &fetcher, &llm, config, lang, out).await;
-    Ok(())
+    // Anew with each config the server reads.
+    loop {
+        let settings = settings(shared);
+        let config = &settings.config;
+        let built = fetch::HttpFetcher::new(&config.fetch)
+            .and_then(|http| Ok((http, crate::llm::OpenAiCompatible::new(&config.llm)?)));
+        let (http, llm) = match built {
+            Ok(built) => built,
+            Err(err) => {
+                // Settings it can't start with, from the start: it waits for
+                // the config file to change.
+                let error = format!("the worker can't start with these settings: {err:#}");
+                eprintln!(
+                    "error: {error}
+It starts as soon as the config file is fixed."
+                );
+                *lock(&shared.worker) = WorkerStatus {
+                    working: false,
+                    error: Some(error),
+                };
+                while self::settings(shared).version == settings.version {
+                    shared.arrived.notified().await;
+                }
+                continue;
+            }
+        };
+        let fetcher = fetch::CapturedFetcher::recording(
+            fetch::CachedFetcher::new(http, std::env::var_os(fetch::PAGE_CACHE_VAR).map(Into::into)),
+            shared.captures.clone(),
+        );
+        work(
+            shared,
+            &mut db,
+            &fetcher,
+            &llm,
+            config,
+            lang,
+            out,
+            settings.version,
+        )
+        .await;
+    }
+}
+
+/// The settings as they are now.
+fn settings(shared: &Shared) -> Arc<Settings> {
+    Arc::clone(&shared.settings.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Reads the config file again whenever it changes, until the server stops.
+async fn watch_config(shared: Arc<Shared>, watch: WatchConfig) {
+    let WatchConfig { path, mut seen, load } = watch;
+    let load = Arc::new(load);
+    let shown = path.display().to_string();
+    // A file that can't be read is reported once, not every few seconds.
+    let mut unreadable = None;
+    loop {
+        tokio::time::sleep(CONFIG_CHECK).await;
+        let mut now = read_config_file(&path).await;
+        if now.as_ref().is_ok_and(|now| *now == seen) {
+            continue;
+        }
+        if now.is_ok() {
+            tokio::time::sleep(CONFIG_SETTLE).await;
+            now = read_config_file(&path).await;
+        }
+        let bytes = match now {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let err = err.to_string();
+                if unreadable.as_ref() != Some(&err) {
+                    eprintln!("warning: can't read {shown} ({err}); the server keeps the settings it has.");
+                    unreadable = Some(err);
+                }
+                continue;
+            }
+        };
+        unreadable = None;
+        if bytes == seen {
+            continue;
+        }
+        let Some(bytes) = bytes else {
+            eprintln!("warning: {shown} is gone; the server keeps the settings it has.");
+            seen = None;
+            continue;
+        };
+        let (from, load, text) = (Arc::clone(&shared), Arc::clone(&load), bytes.clone());
+        match tokio::task::spawn_blocking(move || reload_config(&from, &load, &text)).await {
+            Ok(Ok(Ok(config))) => {
+                seen = Some(bytes);
+                let tags = if config.tags.at_import {
+                    "Pages get tags as they're archived, unless the extension asks for summaries only"
+                } else {
+                    "Pages get summaries only; `tabkeeper revise-tags` tags them"
+                };
+                println!(
+                    "Read {shown} again: {} at {}. {tags}. Block and allow rules apply now; the rest from the next pages, as a run under way finishes with the settings it started with.",
+                    config.llm.model, config.llm.base_url
+                );
+            }
+            // The file's fault: it waits for the next change.
+            Ok(Ok(Err(err))) => {
+                seen = Some(bytes);
+                eprintln!("warning: {shown} changed, but the server keeps the settings it has: {err:#}");
+            }
+            // Not the file's fault: it's tried again.
+            Ok(Err(err)) => eprintln!("warning: reading {shown} again (tried again shortly): {err:#}"),
+            Err(err) => eprintln!("warning: reading {shown} again (tried again shortly): {err}"),
+        }
+    }
+}
+
+/// The config file's contents; None if there's no file.
+/// Off the HTTP side's threads, as a file on a slow disk could hold one up.
+async fn read_config_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    })
+    .await
+    .unwrap_or_else(|err| Err(std::io::Error::other(err)))
+}
+
+/// Takes the config from the file's contents, if they can be used (the
+/// inner result: an error is the file's), and the worker starts anew with
+/// it when it's done with what it's doing. The outer error isn't the file's.
+fn reload_config(shared: &Shared, load: &LoadConfig, text: &[u8]) -> Result<Result<Config>> {
+    let checked = load(text).and_then(|(config, base_filter)| {
+        // Settings the worker couldn't start with are refused here.
+        fetch::HttpFetcher::new(&config.fetch)?;
+        crate::llm::OpenAiCompatible::new(&config.llm)?;
+        Ok((config, base_filter))
+    });
+    let (config, base_filter) = match checked {
+        Ok(checked) => checked,
+        Err(err) => return Ok(Err(err)),
+    };
+    // Under the HTTP side's lock, as a rule added from the extension is.
+    let db = lock(&shared.db);
+    let filter = base_filter.with_added(&db.added_filter_rules()?);
+    // The filter first: a worker that sees the new settings has their rules.
+    *shared.filter.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(filter);
+    let mut settings = shared.settings.write().unwrap_or_else(PoisonError::into_inner);
+    *settings = Arc::new(Settings {
+        config: config.clone(),
+        base_filter,
+        version: settings.version + 1,
+    });
+    drop(settings);
+    drop(db);
+    // A worker waiting after an error tries again now, with these settings.
+    shared.arrived.notify_one();
+    Ok(Ok(config))
 }
 
 /// Processes the waiting pages whenever pages arrive, starting with those
 /// left waiting by an earlier run.
+#[allow(clippy::too_many_arguments)]
 async fn work<F: Fetcher, L: Llm>(
     shared: &Shared,
     db: &mut Db,
@@ -773,8 +961,10 @@ async fn work<F: Fetcher, L: Llm>(
     config: &Config,
     lang: &LangMode,
     out: &Path,
+    version: u64,
 ) {
-    loop {
+    // Until the config file is read again.
+    while settings(shared).version == version {
         lock(&shared.worker).working = true;
         let error = match run_once(shared, db, fetcher, llm, config, lang, out).await {
             Ok(summary) => {
@@ -1035,9 +1225,12 @@ mod tests {
             db: Mutex::new(Db::open(&dir.join("tabkeeper.db")).unwrap()),
             captures: dir.join(CAPTURES_DIR),
             notes: dir.join(render::NOTES_DIR),
-            base_filter: Filter::from_config(&rules, &[], &[]).unwrap(),
+            settings: RwLock::new(Arc::new(Settings {
+                config: Config::default(),
+                base_filter: Filter::from_config(&rules, &[], &[]).unwrap(),
+                version: 0,
+            })),
             filter: RwLock::new(Arc::new(Filter::from_config(&rules, &[], &[]).unwrap())),
-            tags_at_import: true,
             arrived: Notify::new(),
             worker: Mutex::default(),
         }
@@ -1542,6 +1735,92 @@ mod tests {
             .map(|p| p.url)
             .collect();
         assert_eq!(order, ["https://new.example/", pages[0], pages[2], pages[3]]);
+    }
+
+    /// Reads `text` as the config file, as `serve` does when it changes.
+    fn loader() -> LoadConfig {
+        Box::new(move |text| {
+            let config = Config::parse(std::str::from_utf8(text)?)?;
+            let filter = Filter::from_config(&config.filter, &[], &[])?;
+            Ok((config, filter))
+        })
+    }
+
+    #[tokio::test]
+    async fn a_changed_config_is_taken_and_a_broken_one_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(shared(dir.path(), 7343));
+        add_filter_rule(
+            State(Arc::clone(&shared)),
+            rule("domain:added.example", List::Deny),
+        )
+        .await;
+        let changed = "[llm]\nmodel = \"other:1b\"\n[tags]\nat_import = false\n[filter]\nrules = [\"domain:new.example\"]";
+        reload_config(&shared, &loader(), changed.as_bytes())
+            .unwrap()
+            .unwrap();
+        let now = settings(&shared);
+        assert_eq!((now.version, now.config.llm.model.as_str()), (1, "other:1b"));
+        assert!(send(&shared, vec![page("https://a.example/", Some("<p>A</p>"))]).tags_later);
+        let filter = current_filter(&shared);
+        assert!(!filter.allows("https://new.example/"), "the config's new rule");
+        assert!(
+            !filter.allows("https://added.example/"),
+            "a rule added from the extension stays"
+        );
+        assert!(
+            filter.allows("https://bank.example.com/"),
+            "the old config's rule is gone"
+        );
+
+        let err = reload_config(&shared, &loader(), b"[llm]\nmodle = \"typo\"")
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("modle"), "{err:#}");
+        assert_eq!(settings(&shared).version, 1, "the settings it had are kept");
+    }
+
+    /// Waits up to 5 seconds for the worker's status to pass `check`.
+    fn wait_for_worker(shared: &Shared, check: impl Fn(&WorkerStatus) -> bool) -> bool {
+        (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            check(&lock(&shared.worker))
+        })
+    }
+
+    #[test]
+    fn a_worker_that_cant_start_waits_for_a_config_it_can_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(shared(dir.path(), 7343));
+        let mut config = Config::default();
+        config.llm.api_key_env = Some("TABKEEPER_TEST_KEY_NOBODY_SETS".into());
+        *shared.settings.write().unwrap() = Arc::new(Settings {
+            config,
+            base_filter: Filter::default(),
+            version: 0,
+        });
+        let (worker, out) = (Arc::clone(&shared), dir.path().to_path_buf());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = runtime.block_on(start_worker(&worker, &out, &LangMode::English));
+        });
+        assert!(
+            wait_for_worker(&shared, |w| w
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("TABKEEPER_TEST_KEY"))),
+            "it says why it can't start"
+        );
+        reload_config(&shared, &loader(), b"").unwrap().unwrap();
+        // It starts: a run with nothing to do ends without an error.
+        assert!(
+            wait_for_worker(&shared, |w| w.error.is_none() && !w.working),
+            "{:?}",
+            lock(&shared.worker).error
+        );
     }
 
     #[test]
@@ -2170,8 +2449,14 @@ mod tests {
     #[tokio::test]
     async fn the_servers_own_setting_isnt_kept_with_the_pages() {
         let dir = tempfile::tempdir().unwrap();
-        let mut shared = shared(dir.path(), 7343);
-        shared.tags_at_import = false;
+        let shared = shared(dir.path(), 7343);
+        let mut config = Config::default();
+        config.tags.at_import = false;
+        *shared.settings.write().unwrap() = Arc::new(Settings {
+            config,
+            base_filter: Filter::default(),
+            version: 0,
+        });
         let article = sourdough();
         // `serve --tags-later` answers that every page waits for its tags...
         assert!(send(&shared, vec![page("https://a.example/", Some(&article))]).tags_later);

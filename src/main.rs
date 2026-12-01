@@ -190,16 +190,18 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
-    let (mut config, config_path) = Config::load(cli.config.as_deref())?;
-    // A taxonomy file named in the config is next to it, wherever you run from.
-    if let (Some(taxonomy), Some(dir)) = (
-        config.tags.taxonomy.as_mut(),
-        config_path.as_deref().and_then(Path::parent),
-    ) && taxonomy.is_relative()
+/// A taxonomy file named in the config is next to it, wherever you run from.
+fn place_taxonomy(config: &mut Config, config_path: Option<&Path>) {
+    if let (Some(taxonomy), Some(dir)) = (config.tags.taxonomy.as_mut(), config_path.and_then(Path::parent))
+        && taxonomy.is_relative()
     {
         *taxonomy = dir.join(&*taxonomy);
     }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let (mut config, config_path) = Config::load(cli.config.as_deref())?;
+    place_taxonomy(&mut config, config_path.as_deref());
     match cli.command {
         Command::Import {
             file,
@@ -417,14 +419,58 @@ async fn run(cli: Cli) -> Result<()> {
             deny,
             tags_later,
         } => {
-            if let Some(model) = model {
-                config.llm.model = model;
-            }
-            if tags_later {
-                config.tags.at_import = false;
-            }
-            let filter = filter::Filter::from_config(&config.filter, &allow, &deny)?;
-            server::serve(&cli.out, config, server::ServeOptions { port, lang, filter }).await?;
+            // The command line's settings, over the config's as it is now and
+            // as it's read again when it changes.
+            let over = move |mut config: Config| -> Result<(Config, filter::Filter)> {
+                if let Some(model) = &model {
+                    config.llm.model = model.clone();
+                }
+                if tags_later {
+                    config.tags.at_import = false;
+                }
+                let filter = filter::Filter::from_config(&config.filter, &allow, &deny)?;
+                Ok((config, filter))
+            };
+            // The file the settings come from; without one, the one tabkeeper
+            // would read once it's made. Read here once more, so the server
+            // starts with exactly what its watcher compares against.
+            let path = config_path.clone().or_else(config::default_path);
+            let seen = match &path {
+                Some(path) => match std::fs::read(path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+                },
+                None => None,
+            };
+            let from_file = {
+                let (path, over) = (path.clone(), over.clone());
+                move |bytes: &[u8]| -> Result<(Config, filter::Filter)> {
+                    let shown = path
+                        .as_deref()
+                        .map_or("the config".into(), |p| p.display().to_string());
+                    let text = std::str::from_utf8(bytes).with_context(|| format!("reading {shown}"))?;
+                    let mut config = Config::parse(text).with_context(|| format!("parsing {shown}"))?;
+                    place_taxonomy(&mut config, path.as_deref());
+                    over(config)
+                }
+            };
+            let (config, filter) = match &seen {
+                Some(bytes) => from_file(bytes)?,
+                None => over(config)?,
+            };
+            let watch = path.map(|path| server::WatchConfig {
+                path,
+                seen,
+                load: Box::new(from_file),
+            });
+            let options = server::ServeOptions {
+                port,
+                lang,
+                filter,
+                watch,
+            };
+            server::serve(&cli.out, config, options).await?;
         }
         Command::ReviseTags { yes, taxonomy } => {
             if taxonomy.is_some() {
