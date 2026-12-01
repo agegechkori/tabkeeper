@@ -66,13 +66,16 @@ const CONFIG_CHECK: Duration = Duration::from_secs(2);
 /// as an editor may write it in steps.
 const CONFIG_SETTLE: Duration = Duration::from_millis(300);
 
-/// Reads the config file again, with the command line's settings over it:
-/// the config and the filter of its and the command line's rules.
-pub type LoadConfig = Box<dyn Fn() -> Result<(Config, Filter)> + Send + Sync>;
+/// Reads the config file's contents, with the command line's settings over
+/// them: the config and the filter of its and the command line's rules.
+pub type LoadConfig = Box<dyn Fn(&[u8]) -> Result<(Config, Filter)> + Send + Sync>;
 
 /// The config file `serve` watches, and how to read it.
 pub struct WatchConfig {
     pub path: PathBuf,
+    /// What the file held when the server's settings were read from it;
+    /// None if there was none.
+    pub seen: Option<Vec<u8>>,
     pub load: LoadConfig,
 }
 
@@ -276,7 +279,7 @@ pub async fn serve(out: &Path, config: Config, options: ServeOptions) -> Result<
     );
     if let Some(watch) = watch {
         println!(
-            "Changes to {} apply as soon as it's saved; the port and the archive stay as started.",
+            "Changes to {} are read as soon as it's saved: block and allow rules apply at once, the rest from the next pages. The port and the archive stay as started.",
             watch.path.display()
         );
         tokio::spawn(watch_config(Arc::clone(&shared), watch));
@@ -771,14 +774,32 @@ async fn start_worker(shared: &Shared, out: &Path, lang: &LangMode) -> Result<()
     loop {
         let settings = settings(shared);
         let config = &settings.config;
+        let built = fetch::HttpFetcher::new(&config.fetch)
+            .and_then(|http| Ok((http, crate::llm::OpenAiCompatible::new(&config.llm)?)));
+        let (http, llm) = match built {
+            Ok(built) => built,
+            Err(err) => {
+                // Settings it can't start with, from the start: it waits for
+                // the config file to change.
+                let error = format!("the worker can't start with these settings: {err:#}");
+                eprintln!(
+                    "error: {error}
+It starts as soon as the config file is fixed."
+                );
+                *lock(&shared.worker) = WorkerStatus {
+                    working: false,
+                    error: Some(error),
+                };
+                while self::settings(shared).version == settings.version {
+                    shared.arrived.notified().await;
+                }
+                continue;
+            }
+        };
         let fetcher = fetch::CapturedFetcher::recording(
-            fetch::CachedFetcher::new(
-                fetch::HttpFetcher::new(&config.fetch)?,
-                std::env::var_os(fetch::PAGE_CACHE_VAR).map(Into::into),
-            ),
+            fetch::CachedFetcher::new(http, std::env::var_os(fetch::PAGE_CACHE_VAR).map(Into::into)),
             shared.captures.clone(),
         );
-        let llm = crate::llm::OpenAiCompatible::new(&config.llm)?;
         work(
             shared,
             &mut db,
@@ -800,57 +821,110 @@ fn settings(shared: &Shared) -> Arc<Settings> {
 
 /// Reads the config file again whenever it changes, until the server stops.
 async fn watch_config(shared: Arc<Shared>, watch: WatchConfig) {
-    let read = |path: &Path| std::fs::read(path).ok();
-    let mut seen = read(&watch.path);
-    let watch = Arc::new(watch);
+    let WatchConfig { path, mut seen, load } = watch;
+    let load = Arc::new(load);
+    let shown = path.display().to_string();
+    // A file that can't be read is reported once, not every few seconds.
+    let mut unreadable = None;
     loop {
         tokio::time::sleep(CONFIG_CHECK).await;
-        if read(&watch.path) == seen {
+        let mut now = read_config_file(&path).await;
+        if now.as_ref().is_ok_and(|now| *now == seen) {
             continue;
         }
-        tokio::time::sleep(CONFIG_SETTLE).await;
-        seen = read(&watch.path);
-        let path = watch.path.display().to_string();
-        if seen.is_none() {
-            eprintln!("warning: {path} is gone; the server keeps the settings it has.");
-            continue;
+        if now.is_ok() {
+            tokio::time::sleep(CONFIG_SETTLE).await;
+            now = read_config_file(&path).await;
         }
-        let (shared, watch) = (Arc::clone(&shared), Arc::clone(&watch));
-        match tokio::task::spawn_blocking(move || reload_config(&shared, &watch.load)).await {
-            Ok(Ok(config)) => println!(
-                "Read {path} again: {} at {}. Pages from now on are archived with it; a run under way finishes with the settings it started with.",
-                config.llm.model, config.llm.base_url
-            ),
-            Ok(Err(err)) => {
-                eprintln!("warning: {path} changed, but the server keeps the settings it has: {err:#}")
+        let bytes = match now {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let err = err.to_string();
+                if unreadable.as_ref() != Some(&err) {
+                    eprintln!("warning: can't read {shown} ({err}); the server keeps the settings it has.");
+                    unreadable = Some(err);
+                }
+                continue;
             }
-            Err(err) => eprintln!("warning: reading {path} again: {err}"),
+        };
+        unreadable = None;
+        if bytes == seen {
+            continue;
+        }
+        let Some(bytes) = bytes else {
+            eprintln!("warning: {shown} is gone; the server keeps the settings it has.");
+            seen = None;
+            continue;
+        };
+        let (from, load, text) = (Arc::clone(&shared), Arc::clone(&load), bytes.clone());
+        match tokio::task::spawn_blocking(move || reload_config(&from, &load, &text)).await {
+            Ok(Ok(Ok(config))) => {
+                seen = Some(bytes);
+                let tags = if config.tags.at_import {
+                    "Pages get tags as they're archived, unless the extension asks for summaries only"
+                } else {
+                    "Pages get summaries only; `tabkeeper revise-tags` tags them"
+                };
+                println!(
+                    "Read {shown} again: {} at {}. {tags}. Block and allow rules apply now; the rest from the next pages, as a run under way finishes with the settings it started with.",
+                    config.llm.model, config.llm.base_url
+                );
+            }
+            // The file's fault: it waits for the next change.
+            Ok(Ok(Err(err))) => {
+                seen = Some(bytes);
+                eprintln!("warning: {shown} changed, but the server keeps the settings it has: {err:#}");
+            }
+            // Not the file's fault: it's tried again.
+            Ok(Err(err)) => eprintln!("warning: reading {shown} again (tried again shortly): {err:#}"),
+            Err(err) => eprintln!("warning: reading {shown} again (tried again shortly): {err}"),
         }
     }
 }
 
-/// Takes the config as the file now has it, if it can be used: the worker
-/// starts anew with it when it's done with what it's doing.
-fn reload_config(shared: &Shared, load: &LoadConfig) -> Result<Config> {
-    let (config, base_filter) = load()?;
-    // Settings the worker couldn't start with are refused here.
-    fetch::HttpFetcher::new(&config.fetch)?;
-    crate::llm::OpenAiCompatible::new(&config.llm)?;
+/// The config file's contents; None if there's no file.
+/// Off the HTTP side's threads, as a file on a slow disk could hold one up.
+async fn read_config_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    })
+    .await
+    .unwrap_or_else(|err| Err(std::io::Error::other(err)))
+}
+
+/// Takes the config from the file's contents, if they can be used (the
+/// inner result: an error is the file's), and the worker starts anew with
+/// it when it's done with what it's doing. The outer error isn't the file's.
+fn reload_config(shared: &Shared, load: &LoadConfig, text: &[u8]) -> Result<Result<Config>> {
+    let checked = load(text).and_then(|(config, base_filter)| {
+        // Settings the worker couldn't start with are refused here.
+        fetch::HttpFetcher::new(&config.fetch)?;
+        crate::llm::OpenAiCompatible::new(&config.llm)?;
+        Ok((config, base_filter))
+    });
+    let (config, base_filter) = match checked {
+        Ok(checked) => checked,
+        Err(err) => return Ok(Err(err)),
+    };
     // Under the HTTP side's lock, as a rule added from the extension is.
     let db = lock(&shared.db);
     let filter = base_filter.with_added(&db.added_filter_rules()?);
+    // The filter first: a worker that sees the new settings has their rules.
+    *shared.filter.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(filter);
     let mut settings = shared.settings.write().unwrap_or_else(PoisonError::into_inner);
     *settings = Arc::new(Settings {
         config: config.clone(),
         base_filter,
         version: settings.version + 1,
     });
-    *shared.filter.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(filter);
     drop(settings);
     drop(db);
     // A worker waiting after an error tries again now, with these settings.
     shared.arrived.notify_one();
-    Ok(config)
+    Ok(Ok(config))
 }
 
 /// Processes the waiting pages whenever pages arrive, starting with those
@@ -1577,9 +1651,9 @@ mod tests {
     }
 
     /// Reads `text` as the config file, as `serve` does when it changes.
-    fn loader(text: &'static str) -> LoadConfig {
-        Box::new(move || {
-            let config = Config::parse(text)?;
+    fn loader() -> LoadConfig {
+        Box::new(move |text| {
+            let config = Config::parse(std::str::from_utf8(text)?)?;
             let filter = Filter::from_config(&config.filter, &[], &[])?;
             Ok((config, filter))
         })
@@ -1595,7 +1669,9 @@ mod tests {
         )
         .await;
         let changed = "[llm]\nmodel = \"other:1b\"\n[tags]\nat_import = false\n[filter]\nrules = [\"domain:new.example\"]";
-        reload_config(&shared, &loader(changed)).unwrap();
+        reload_config(&shared, &loader(), changed.as_bytes())
+            .unwrap()
+            .unwrap();
         let now = settings(&shared);
         assert_eq!((now.version, now.config.llm.model.as_str()), (1, "other:1b"));
         assert!(send(&shared, vec![page("https://a.example/", Some("<p>A</p>"))]).tags_later);
@@ -1610,9 +1686,54 @@ mod tests {
             "the old config's rule is gone"
         );
 
-        let err = reload_config(&shared, &loader("[llm]\nmodle = \"typo\"")).unwrap_err();
+        let err = reload_config(&shared, &loader(), b"[llm]\nmodle = \"typo\"")
+            .unwrap()
+            .unwrap_err();
         assert!(format!("{err:#}").contains("modle"), "{err:#}");
         assert_eq!(settings(&shared).version, 1, "the settings it had are kept");
+    }
+
+    /// Waits up to 5 seconds for the worker's status to pass `check`.
+    fn wait_for_worker(shared: &Shared, check: impl Fn(&WorkerStatus) -> bool) -> bool {
+        (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            check(&lock(&shared.worker))
+        })
+    }
+
+    #[test]
+    fn a_worker_that_cant_start_waits_for_a_config_it_can_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(shared(dir.path(), 7343));
+        let mut config = Config::default();
+        config.llm.api_key_env = Some("TABKEEPER_TEST_KEY_NOBODY_SETS".into());
+        *shared.settings.write().unwrap() = Arc::new(Settings {
+            config,
+            base_filter: Filter::default(),
+            version: 0,
+        });
+        let (worker, out) = (Arc::clone(&shared), dir.path().to_path_buf());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = runtime.block_on(start_worker(&worker, &out, &LangMode::English));
+        });
+        assert!(
+            wait_for_worker(&shared, |w| w
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("TABKEEPER_TEST_KEY"))),
+            "it says why it can't start"
+        );
+        reload_config(&shared, &loader(), b"").unwrap().unwrap();
+        // It starts: a run with nothing to do ends without an error.
+        assert!(
+            wait_for_worker(&shared, |w| w.error.is_none() && !w.working),
+            "{:?}",
+            lock(&shared.worker).error
+        );
     }
 
     #[test]
