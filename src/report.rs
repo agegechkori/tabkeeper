@@ -91,7 +91,7 @@ pub struct ModelReport {
 pub struct Stage {
     pub model: String,
     pub server: String,
-    /// `[llm.extra_body]` settings, e.g. `reasoning_effort=none`.
+    /// The fields sent with each request (`LlmConfig::extra_body`), e.g. `reasoning_effort=none`.
     pub options: Vec<String>,
     pub usage: StageUsage,
     /// Embedding requests that failed during the run (embeddings only).
@@ -349,7 +349,7 @@ pub async fn build(db: &Db, ctx: &RunContext<'_>) -> Result<Report> {
         server: config.llm.base_url.clone(),
         options: config
             .llm
-            .extra_body
+            .extra_body()
             .iter()
             .map(|(k, v)| format!("{k}={}", v.as_str().map_or(v.to_string(), str::to_string)))
             .collect(),
@@ -553,7 +553,8 @@ pub fn warnings(report: &Report) -> Vec<String> {
         if output_per_reply > 1500 {
             out.push(format!(
                 "Average {output_per_reply} output tokens per reply; the model may be thinking before it \
-                 answers. On Ollama, set reasoning_effort = \"none\" in [llm.extra_body]."
+                 answers. On Ollama, set reasoning_effort = \"none\" in [llm.extra_body] (tabkeeper adds it \
+                 itself at port 11434 unless the table says how the model thinks or is empty)."
             ));
         }
         if let Some(context) = report.model.server.as_ref().and_then(|s| s.context_tokens) {

@@ -96,7 +96,7 @@ impl ReconcileConfig {
             config.model = model.clone();
         }
         if let Some(extra_body) = &self.extra_body {
-            config.extra_body = extra_body.clone();
+            config.extra_body_set = Some(extra_body.clone());
         }
         if let Some(cap) = self.max_output_tokens {
             config.max_output_tokens = cap;
@@ -225,8 +225,10 @@ pub struct LlmConfig {
     /// Most tokens a reply may have; 0 means no limit.
     pub max_output_tokens: u32,
     /// Extra fields merged into every request body, for server-specific
-    /// options such as turning off a model's thinking step.
-    pub extra_body: serde_json::Map<String, serde_json::Value>,
+    /// options such as turning off a model's thinking step. Unset, see
+    /// `extra_body()`.
+    #[serde(rename = "extra_body")]
+    pub extra_body_set: Option<serde_json::Map<String, serde_json::Value>>,
     /// Retries after a connection error, timeout, HTTP 429 or server error.
     pub retries: u32,
     /// Limit on requests per minute, for cloud APIs; 0 means no limit.
@@ -236,7 +238,47 @@ pub struct LlmConfig {
     pub price_output_per_mtok: f64,
 }
 
+/// The field and value that turn a model's thinking off on Ollama.
+pub const THINKING_OFF: (&str, &str) = ("reasoning_effort", "none");
+
 impl LlmConfig {
+    /// The fields merged into every request: the config's, and, on Ollama,
+    /// thinking off (`reasoning_effort = "none"`, `THINKING_OFF`) unless they
+    /// say how the model thinks (`reasoning_effort`, `reasoning`, or `think` other than false).
+    /// Thinking models such as qwen3 then answer many times faster and within
+    /// `max_output_tokens`; models that don't think ignore it. Elsewhere
+    /// nothing, as some APIs reject the field. An empty table
+    /// (`extra_body = {}`) lets a model think, as does setting one of those.
+    pub fn extra_body(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut body = self.extra_body_set.clone().unwrap_or_default();
+        if self.thinking_off_by_default() {
+            body.insert(THINKING_OFF.0.into(), THINKING_OFF.1.into());
+        }
+        body
+    }
+
+    /// Whether tabkeeper turns thinking off itself (`extra_body`), rather than
+    /// the config saying how the model thinks.
+    pub fn thinking_off_by_default(&self) -> bool {
+        // `think = false` isn't a choice here: Ollama's OpenAI-style API,
+        // which tabkeeper uses, ignores `think`, so thinking stays off.
+        let says = |body: &serde_json::Map<String, serde_json::Value>| {
+            body.is_empty()
+                || body.contains_key("reasoning_effort")
+                || body.contains_key("reasoning")
+                || body
+                    .get("think")
+                    .is_some_and(|think| think != &serde_json::Value::Bool(false))
+        };
+        self.is_ollama() && !self.extra_body_set.as_ref().is_some_and(says)
+    }
+
+    /// Whether requests go to Ollama: a server at Ollama's port, here or on
+    /// another computer, as the report also takes it.
+    fn is_ollama(&self) -> bool {
+        url::Url::parse(&self.base_url).is_ok_and(|url| url.port() == Some(11434))
+    }
+
     pub fn prices(&self) -> crate::usage::Prices {
         crate::usage::Prices {
             input_per_mtok: self.price_input_per_mtok,
@@ -266,7 +308,7 @@ impl Default for LlmConfig {
             temperature: 0.2,
             timeout_secs: 300,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
-            extra_body: serde_json::Map::new(),
+            extra_body_set: None,
             retries: 3,
             requests_per_minute: 0,
             price_input_per_mtok: 0.0,
