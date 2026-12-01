@@ -269,11 +269,17 @@ export function describe(received: Received, notWeb: number, sent: number): stri
   if (sent === 0) {
     return notWeb > 0 ? `Nothing to send: ${count(notWeb, "tab isn't a web page", "tabs aren't web pages")}.` : 'No tabs to send.';
   }
+  // Pages that failed, and weren't tried again for want of the browser's copy
+  // (a page not found, behind a login or not HTML; with an older tabkeeper,
+  // any), are counted as known; they aren't archived.
+  const failedBefore = received.pages?.filter((page) => page.outcome === 'failed_before').length ?? 0;
+  const archived = received.known - failedBefore;
   const parts = [
     received.added && `${received.added} new`,
     received.retried && `${received.retried} that had failed, tried again`,
     received.waiting && `${received.waiting} already waiting`,
-    received.known && `${received.known} already archived`,
+    archived && `${archived} already archived`,
+    failedBefore && `${failedBefore} that had failed, not tried again without the page (send them again with the tabs loaded)`,
     received.duplicates && count(received.duplicates, 'duplicate', 'duplicates'),
     received.filtered && `${received.filtered} skipped by your filter`,
     received.not_web && `${received.not_web} not web pages`,
