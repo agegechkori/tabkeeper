@@ -1043,7 +1043,7 @@ async fn run_once<F: Fetcher, L: Llm>(
             tags: config.tags.style,
         }),
         saving: Some(&gate),
-        retried_failures_stop: false,
+        for_server: true,
     };
     let run = async {
         let summary = pipeline::process_pending(&mut *db, fetcher, llm, &options).await?;
@@ -1647,7 +1647,7 @@ mod tests {
                 tags: config.tags.style,
             }),
             saving: None,
-            retried_failures_stop: false,
+            for_server: true,
         };
         pipeline::process_pending(&mut db, &fetcher, &Reader, &options)
             .await
@@ -1726,15 +1726,6 @@ mod tests {
         // With the tab's copy, any page is tried again.
         let loaded = send(&shared, vec![page(pages[2], Some("<p>Signed in</p>"))]);
         assert_eq!(loaded.pages, vec![outcome("retried", Some(pages[2]), true)]);
-        // A new page goes before those tried again.
-        send(&shared, vec![page("https://new.example/", None)]);
-        let order: Vec<String> = lock(&shared.db)
-            .pending_pages()
-            .unwrap()
-            .into_iter()
-            .map(|p| p.url)
-            .collect();
-        assert_eq!(order, ["https://new.example/", pages[0], pages[2], pages[3]]);
     }
 
     /// Reads `text` as the config file, as `serve` does when it changes.

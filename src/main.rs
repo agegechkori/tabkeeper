@@ -345,7 +345,7 @@ async fn run(cli: Cli) -> Result<()> {
                 progress_to_stderr: json,
                 notes: None,
                 saving: None,
-                retried_failures_stop: true,
+                for_server: false,
             };
             let pages_started = std::time::SystemTime::now();
             let result = pipeline::process_pending(&mut db, &fetcher, &llm, &options).await;

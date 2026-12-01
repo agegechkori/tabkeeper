@@ -178,6 +178,9 @@ pub struct PendingPage {
     pub browser_title: Option<String>,
     /// Tried before: it failed, and waits to be tried again.
     pub tried_before: bool,
+    /// It failed at the model last time (an invalid reply, a request the
+    /// model's server refused, or one that timed out).
+    pub failed_at_model: bool,
 }
 
 /// What a page sent again needs known: whether it can be tried again.
@@ -399,19 +402,21 @@ impl Db {
     }
 
     /// Makes one failed or unreachable page pending again. Returns whether it
-    /// was one.
+    /// was one. Why it failed (`error_kind`) stays until it's saved again, so
+    /// a run knows a page that failed at the model before.
     pub fn retry_page(&self, url: &str) -> Result<bool> {
         Ok(self.conn.execute(
-            "UPDATE pages SET status = 'pending', error = NULL, error_kind = NULL
+            "UPDATE pages SET status = 'pending', error = NULL
              WHERE url = ?1 AND status IN ('failed', 'unreachable')",
             [url],
         )? == 1)
     }
 
-    /// Makes failed and unreachable pages pending again.
+    /// Makes failed and unreachable pages pending again, keeping why they
+    /// failed as `retry_page` does.
     pub fn retry_failed(&self) -> Result<usize> {
         Ok(self.conn.execute(
-            "UPDATE pages SET status = 'pending', error = NULL, error_kind = NULL
+            "UPDATE pages SET status = 'pending', error = NULL
              WHERE status IN ('failed', 'unreachable')",
             [],
         )?)
@@ -538,20 +543,18 @@ impl Db {
     }
 
     pub fn pending_pages(&self) -> Result<Vec<PendingPage>> {
-        let mut stmt = self
-            .conn
-            // Pages tried before (sent again after failing) after those never
-            // tried, so pages that keep failing don't hold up new ones.
-            .prepare(
-                "SELECT id, url, browser_title, processed_at IS NOT NULL FROM pages WHERE status = 'pending'
-                 ORDER BY processed_at IS NOT NULL, id",
-            )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, browser_title, processed_at IS NOT NULL,
+                        error_kind IN ('invalid_reply', 'rejected', 'model_timeout')
+                 FROM pages WHERE status = 'pending' ORDER BY id",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok(PendingPage {
                 id: r.get(0)?,
                 url: r.get(1)?,
                 browser_title: r.get(2)?,
                 tried_before: r.get(3)?,
+                failed_at_model: r.get::<_, Option<bool>>(4)?.unwrap_or(false),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
