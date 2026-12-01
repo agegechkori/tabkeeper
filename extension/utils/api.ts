@@ -1,4 +1,5 @@
 import type { FilterRule, RuleList } from './filter';
+import { betterSettings } from './native';
 import type { Settings } from './settings';
 
 /** A page as `tabkeeper serve` takes it. Without `html`, the server fetches the page. */
@@ -77,20 +78,46 @@ export class ServerError extends Error {
     message: string,
     /** The server's answer, when it answered with an error. */
     readonly status?: number,
+    /** Other settings may work: none were set, the server can't be reached, or it refused the token. */
+    readonly settingsWrong = false,
   ) {
     super(message);
   }
 }
 
+/** How to set the extension up, said after what went wrong. */
+const SET_UP =
+  'Run `tabkeeper connect-browsers` once to let the extension find it by itself, or copy the token `tabkeeper serve` prints into the settings.';
+
+/**
+ * A request to the server. If the settings don't work (none yet, the server can't be reached, or
+ * it refused the token), it's sent once more with those `tabkeeper native-host` gives, if they
+ * differ, and those are kept.
+ */
 async function request(settings: Settings, path: string, init: RequestInit = {}): Promise<Response> {
+  try {
+    return await attempt(settings, path, init);
+  } catch (err) {
+    if (!(err instanceof ServerError) || !err.settingsWrong) throw err;
+    const better = await betterSettings(settings);
+    if (!better) throw err;
+    return attempt(better, path, init);
+  }
+}
+
+async function attempt(settings: Settings, path: string, init: RequestInit): Promise<Response> {
   if (!settings.token) {
-    throw new ServerError('No token yet: copy the one `tabkeeper serve` prints into the settings.');
+    throw new ServerError(`tabkeeper isn't set up yet. ${SET_UP}`, undefined, true);
   }
   let url: URL;
   try {
     url = new URL(path, settings.server);
   } catch {
-    throw new ServerError(`"${settings.server}" isn't a server address. It should look like http://127.0.0.1:7343.`);
+    throw new ServerError(
+      `"${settings.server}" isn't a server address. It should look like http://127.0.0.1:7343.`,
+      undefined,
+      true,
+    );
   }
   let response: Response;
   try {
@@ -99,10 +126,10 @@ async function request(settings: Settings, path: string, init: RequestInit = {})
       headers: { ...init.headers, Authorization: `Bearer ${settings.token}` },
     });
   } catch {
-    throw new ServerError(`Can't reach tabkeeper at ${settings.server}. Is \`tabkeeper serve\` running?`);
+    throw new ServerError(`Can't reach tabkeeper at ${settings.server}. Is \`tabkeeper serve\` running?`, undefined, true);
   }
   if (response.status === 401) {
-    throw new ServerError('tabkeeper refused the token: copy the one `tabkeeper serve` prints into the settings.');
+    throw new ServerError(`tabkeeper refused the token. ${SET_UP}`, 401, true);
   }
   if (response.status === 403) {
     throw new ServerError('tabkeeper only answers requests to 127.0.0.1 or localhost: use one of them in the server address.');

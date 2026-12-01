@@ -9,6 +9,7 @@ use filter::FromConfig as _;
 mod import;
 mod llm;
 mod meanings;
+mod native;
 mod pipeline;
 mod progress;
 mod reconcile;
@@ -159,6 +160,20 @@ enum Command {
     },
     /// Show which config file is used, and an example config.
     Config,
+    /// Let the browser extension find `tabkeeper serve` by itself, without
+    /// its token pasted into its settings: tells Chrome, Chromium, Brave,
+    /// Edge, Vivaldi and Firefox, those installed, about `tabkeeper
+    /// native-host`. Run it again if this program moves.
+    ConnectBrowsers,
+    /// What a browser runs for the extension (native messaging): answers it
+    /// with where the latest `tabkeeper serve` listens, and its token.
+    #[command(hide = true)]
+    NativeHost {
+        /// What the browser passes: the extension's origin, or the host's
+        /// manifest and the extension's ID. Ignored.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        browser_args: Vec<String>,
+    },
     /// Send recorded review requests again and print each with its new reply
     /// (for experiments). FILE has one JSON line per request, as a review
     /// writes them to the TABKEEPER_TRACE file: name, system, user, schema.
@@ -190,6 +205,21 @@ async fn main() -> ExitCode {
     }
 }
 
+/// `tabkeeper connect-browsers`.
+fn connect_browsers() -> Result<()> {
+    let targets = native::targets();
+    if targets.is_empty() {
+        anyhow::bail!("found no Chrome, Chromium, Brave, Edge, Vivaldi or Firefox for this user");
+    }
+    let told = native::connect(&targets)?;
+    println!(
+        "Told {} about tabkeeper. The extension now finds `tabkeeper serve` by itself: reload it if it's open.",
+        told.join(", ")
+    );
+    println!("Run this again if the tabkeeper program moves.");
+    Ok(())
+}
+
 /// A taxonomy file named in the config is next to it, wherever you run from.
 fn place_taxonomy(config: &mut Config, config_path: Option<&Path>) {
     if let (Some(taxonomy), Some(dir)) = (config.tags.taxonomy.as_mut(), config_path.and_then(Path::parent))
@@ -200,6 +230,20 @@ fn place_taxonomy(config: &mut Config, config_path: Option<&Path>) {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    // Before the config is read: the browser reads standard output, and a
+    // config file being edited mustn't stop the extension finding the server.
+    match &cli.command {
+        Command::NativeHost { .. } => {
+            let path = native::connection_path();
+            return native::run_host(
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout().lock(),
+                path.as_deref(),
+            );
+        }
+        Command::ConnectBrowsers => return connect_browsers(),
+        _ => {}
+    }
     let (mut config, config_path) = Config::load(cli.config.as_deref())?;
     place_taxonomy(&mut config, config_path.as_deref());
     match cli.command {
@@ -559,6 +603,9 @@ async fn run(cli: Cli) -> Result<()> {
                 (None, None) => println!("No config file; using defaults."),
             }
             print!("\nExample config:\n\n{}", config::EXAMPLE);
+        }
+        Command::ConnectBrowsers | Command::NativeHost { .. } => {
+            unreachable!("handled before the config is read")
         }
     }
     Ok(())
