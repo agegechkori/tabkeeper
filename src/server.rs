@@ -815,33 +815,54 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
 }
 
 async fn start_worker(shared: &Shared, out: &Path, lang: &LangMode) -> Result<()> {
-    let mut db = Db::open(&out.join("tabkeeper.db"))?;
+    let mut db = loop {
+        match Db::open(&out.join("tabkeeper.db")) {
+            Ok(db) => break db,
+            Err(err) => {
+                let error = format!("the worker can't open the archive: {err:#}");
+                eprintln!(
+                    "error: {error}\nIt tries again in {} minutes.",
+                    RETRY_AFTER_ERROR.as_secs() / 60
+                );
+                set_worker_error(shared, error);
+                let _ = tokio::time::timeout(RETRY_AFTER_ERROR, shared.arrived.notified()).await;
+            }
+        }
+    };
+    // The model's client, kept while its settings stay the same, so a
+    // reload doesn't restart its requests-per-minute spacing.
+    let mut kept_llm: Option<crate::llm::OpenAiCompatible> = None;
     // Anew with each config the server reads.
     loop {
         let settings = settings(shared);
         let config = &settings.config;
-        let built = fetch::HttpFetcher::new(&config.fetch)
-            .and_then(|http| Ok((http, crate::llm::OpenAiCompatible::new(&config.llm)?)));
+        let reuse = kept_llm.take().filter(|llm| llm.config() == &config.llm);
+        let built = fetch::HttpFetcher::new(&config.fetch).and_then(|http| {
+            let llm = match reuse {
+                Some(llm) => llm,
+                None => crate::llm::OpenAiCompatible::new(&config.llm)?,
+            };
+            Ok((http, llm))
+        });
         let (http, llm) = match built {
             Ok(built) => built,
             Err(err) => {
-                // Settings it can't start with, from the start: it waits for
-                // the config file to change.
+                // Settings it can't start with: it waits for the config
+                // file to change.
                 let error = format!("the worker can't start with these settings: {err:#}");
                 eprintln!(
-                    "error: {error}
-It starts as soon as the config file is fixed."
+                    "error: {error}\nIt starts once the config file is fixed and saved; a missing environment \
+                     variable needs the server started again with it set."
                 );
-                *lock(&shared.worker) = WorkerStatus {
-                    working: false,
-                    error: Some(error),
-                };
+                set_worker_error(shared, error);
                 while self::settings(shared).version == settings.version {
                     shared.arrived.notified().await;
                 }
                 continue;
             }
         };
+        // What stopped it before is fixed.
+        lock(&shared.worker).error = None;
         let fetcher = fetch::CapturedFetcher::recording(
             fetch::CachedFetcher::new(http, std::env::var_os(fetch::PAGE_CACHE_VAR).map(Into::into)),
             shared.captures.clone(),
@@ -857,7 +878,16 @@ It starts as soon as the config file is fixed."
             settings.version,
         )
         .await;
+        kept_llm = Some(llm);
     }
+}
+
+/// Says why the worker isn't working.
+fn set_worker_error(shared: &Shared, error: String) {
+    *lock(&shared.worker) = WorkerStatus {
+        working: false,
+        error: Some(error),
+    };
 }
 
 /// The settings as they are now.
@@ -870,17 +900,29 @@ async fn watch_config(shared: Arc<Shared>, watch: WatchConfig) {
     let WatchConfig { path, mut seen, load } = watch;
     let load = Arc::new(load);
     let shown = path.display().to_string();
-    // A file that can't be read is reported once, not every few seconds.
+    // A problem that lasts is reported once, not every few seconds: a file
+    // that can't be read, or a reload that fails for another reason.
     let mut unreadable = None;
+    let mut failing = None;
     loop {
         tokio::time::sleep(CONFIG_CHECK).await;
-        let mut now = read_config_file(&path).await;
-        if now.as_ref().is_ok_and(|now| *now == seen) {
+        let first = read_config_file(&path).await;
+        if first.is_ok() {
+            unreadable = None;
+        }
+        if first.as_ref().is_ok_and(|now| *now == seen) {
             continue;
         }
-        if now.is_ok() {
+        let mut now = first;
+        if let Ok(changed) = &now {
+            let changed = changed.is_some();
             tokio::time::sleep(CONFIG_SETTLE).await;
             now = read_config_file(&path).await;
+            // Gone just after it changed: an editor between moving the old
+            // file aside and writing the new one. It's read next time.
+            if changed && now.as_ref().is_ok_and(Option::is_none) {
+                continue;
+            }
         }
         let bytes = match now {
             Ok(bytes) => bytes,
@@ -893,7 +935,6 @@ async fn watch_config(shared: Arc<Shared>, watch: WatchConfig) {
                 continue;
             }
         };
-        unreadable = None;
         if bytes == seen {
             continue;
         }
@@ -903,7 +944,11 @@ async fn watch_config(shared: Arc<Shared>, watch: WatchConfig) {
             continue;
         };
         let (from, load, text) = (Arc::clone(&shared), Arc::clone(&load), bytes.clone());
-        match tokio::task::spawn_blocking(move || reload_config(&from, &load, &text)).await {
+        let reloaded = tokio::task::spawn_blocking(move || reload_config(&from, &load, &text)).await;
+        if !matches!(reloaded, Ok(Err(_))) {
+            failing = None;
+        }
+        match reloaded {
             Ok(Ok(Ok(config))) => {
                 seen = Some(bytes);
                 let tags = if config.tags.at_import {
@@ -921,9 +966,21 @@ async fn watch_config(shared: Arc<Shared>, watch: WatchConfig) {
                 seen = Some(bytes);
                 eprintln!("warning: {shown} changed, but the server keeps the settings it has: {err:#}");
             }
-            // Not the file's fault: it's tried again.
-            Ok(Err(err)) => eprintln!("warning: reading {shown} again (tried again shortly): {err:#}"),
-            Err(err) => eprintln!("warning: reading {shown} again (tried again shortly): {err}"),
+            // Reading it panicked: the file's fault too.
+            Err(err) => {
+                seen = Some(bytes);
+                eprintln!(
+                    "warning: {shown} changed, but reading it failed, so the server keeps the settings it has: {err}"
+                );
+            }
+            // Not the file's fault (the archive, say): it's tried again.
+            Ok(Err(err)) => {
+                let err = format!("{err:#}");
+                if failing.as_ref() != Some(&err) {
+                    eprintln!("warning: taking the changes to {shown} failed, and is tried again: {err}");
+                    failing = Some(err);
+                }
+            }
         }
     }
 }

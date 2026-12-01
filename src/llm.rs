@@ -147,6 +147,11 @@ pub struct OpenAiCompatible {
 }
 
 impl OpenAiCompatible {
+    /// The settings it was made with.
+    pub fn config(&self) -> &LlmConfig {
+        &self.config
+    }
+
     pub fn new(config: &LlmConfig) -> Result<Self> {
         let api_key = match &config.api_key_env {
             Some(var) => Some(
