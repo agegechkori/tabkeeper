@@ -67,7 +67,7 @@ pub fn plan(db: Option<&Db>, text: &str, filter: &Filter, retry_failed: bool) ->
         plan.from_archive = db
             .urls_with_status(&statuses)?
             .iter()
-            .filter(|url| filter.allows(url))
+            .filter(|(url, group)| filter.allows_found(url, crate::db::found(group.as_deref())))
             .count();
     }
     Ok(plan)
@@ -269,6 +269,34 @@ mod tests {
             (p.new, p.from_archive),
             (4, 0),
             "without an archive everything is new"
+        );
+    }
+
+    #[test]
+    fn counts_pages_waiting_from_tabs_as_their_groups_decide() {
+        let db = Db::open_in_memory().unwrap();
+        for (url, group) in [
+            ("https://a.com/", Some("Reading")),
+            ("https://b.com/", Some("")),
+            ("https://c.com/", None),
+        ] {
+            db.add_page(url, url, None, "browser").unwrap();
+            if let Some(group) = group {
+                db.set_tab_group(url, group).unwrap();
+            }
+        }
+        let mut filter = Filter::default();
+        filter
+            .push(
+                "group:Reading",
+                crate::filter::List::Allow,
+                crate::filter::Source::Config,
+            )
+            .unwrap();
+        let p = plan(Some(&db), "", &filter, false).unwrap();
+        assert_eq!(
+            p.from_archive, 2,
+            "the tab in Reading, and the import, which group rules leave be; not the tab in no group"
         );
     }
 

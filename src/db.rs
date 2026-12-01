@@ -218,6 +218,8 @@ pub struct PageRetry {
     pub tried_before: bool,
     /// When it was last saved (RFC 3339), if it was.
     pub processed_at: Option<String>,
+    /// The tab it was last sent from (`PendingPage::tab_group`).
+    pub tab_group: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -925,7 +927,8 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT status, error_kind, error, processed_at IS NOT NULL, processed_at FROM pages WHERE url = ?1",
+                "SELECT status, error_kind, error, processed_at IS NOT NULL, processed_at, tab_group
+                 FROM pages WHERE url = ?1",
                 [url],
                 |r| {
                     Ok(PageRetry {
@@ -934,6 +937,7 @@ impl Db {
                         error: r.get(2)?,
                         tried_before: r.get(3)?,
                         processed_at: r.get(4)?,
+                        tab_group: r.get(5)?,
                     })
                 },
             )
@@ -959,12 +963,17 @@ impl Db {
     }
 
     /// URLs of pages with any of these statuses.
-    pub fn urls_with_status(&self, statuses: &[&str]) -> Result<Vec<String>> {
+    /// Each with its `tab_group` (`PendingPage::tab_group`), none in an
+    /// archive older than tab groups (read only, for --dry-run).
+    pub fn urls_with_status(&self, statuses: &[&str]) -> Result<Vec<(String, Option<String>)>> {
         let placeholders = vec!["?"; statuses.len()].join(", ");
-        let mut stmt = self
-            .conn
-            .prepare(&format!("SELECT url FROM pages WHERE status IN ({placeholders})"))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(statuses), |r| r.get(0))?;
+        let tab_group = if self.version >= 13 { "tab_group" } else { "NULL" };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT url, {tab_group} FROM pages WHERE status IN ({placeholders})"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(statuses), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1415,7 +1424,10 @@ mod tests {
             db.page_status("https://a.com/").unwrap().as_deref(),
             Some("pending")
         );
-        assert_eq!(db.urls_with_status(&["pending"]).unwrap(), ["https://a.com/"]);
+        assert_eq!(
+            db.urls_with_status(&["pending"]).unwrap(),
+            [("https://a.com/".to_string(), None)]
+        );
         assert_eq!(
             db.latest_run_report().unwrap(),
             None,

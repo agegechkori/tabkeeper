@@ -139,16 +139,31 @@ async function loadRules(): Promise<void> {
   }
 }
 
+const isGroupRule = (rule: string) => /^\s*group\s*:/.test(rule);
+
+/**
+ * What a new allow rule starts to limit, as a question, if it does: the first allow rule limits
+ * the tabs sent, and the first that isn't on a tab group limits imports too, which group rules
+ * leave be.
+ */
+function limits(rule: string): string | undefined {
+  const allows = rules.filter((r) => r.list === 'allow');
+  const after = 'Blocking still wins over allowing.';
+  if (isGroupRule(rule)) {
+    if (allows.length > 0) return undefined;
+    return `Allow only the tabs of the group ${rule.replace(/^\s*group\s*:\s*/, '')}? With an allow rule, only tabs matching an allow rule are sent. Group rules don't limit what's imported. ${after}`;
+  }
+  if (allows.some((r) => !isGroupRule(r.rule))) return undefined;
+  if (allows.length > 0) {
+    return `Allow ${rule}? Your allow list has only tab group rules, which leave imports be: with this rule, only pages matching it are imported. ${after}`;
+  }
+  return `Allow only ${rule}? With an allow rule, only pages matching an allow rule are sent or imported. ${after}`;
+}
+
 /** Changes the lists; says whether it did. The first allow rule asks first: it limits what's sent. */
 async function change(rule: string, to: RuleList, add: boolean): Promise<boolean> {
-  if (add && to === 'allow' && !rules.some((r) => r.list === 'allow')) {
-    const sure = confirm(
-      rule.startsWith('group:')
-        ? `Allow only the tabs of the group ${rule.slice('group:'.length)}? With an allow rule, only tabs matching an allow rule are sent, and blocking still wins over allowing. Group rules don't limit what's imported.`
-        : `Allow only ${rule}? With an allow rule, only pages matching an allow rule are sent or imported, and blocking still wins over allowing.`,
-    );
-    if (!sure) return false;
-  }
+  const ask = add && to === 'allow' ? limits(rule) : undefined;
+  if (ask && !confirm(ask)) return false;
   try {
     const settings = await loadSettings();
     rules = await (add ? addFilterRule(settings, rule, to) : removeFilterRule(settings, rule, to));

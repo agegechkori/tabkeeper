@@ -35,6 +35,38 @@ impl FromConfig for Filter {
     }
 }
 
+/// What an import should know of the filter's rules on tab groups, which
+/// only tabs the browser extension sends are in: an import leaves them out.
+pub fn import_notes(filter: &Filter) -> Vec<String> {
+    let group = |e: &&tabkeeper_filter::Entry| e.rule.starts_with("group:");
+    let mut notes = Vec::new();
+    let typed: Vec<&str> = filter
+        .entries()
+        .iter()
+        .filter(|e| e.from == Source::CommandLine)
+        .filter(group)
+        .map(|e| e.rule.as_str())
+        .collect();
+    if !typed.is_empty() {
+        notes.push(format!(
+            "{}: rules on tab groups only apply to tabs the browser extension sends, not to this import",
+            typed.join(", ")
+        ));
+    }
+    let mut allow = filter
+        .entries()
+        .iter()
+        .filter(|e| e.list == List::Allow)
+        .peekable();
+    if allow.peek().is_some() && allow.all(|e| group(&e)) && filter.unread().is_empty() {
+        notes.push(
+            "the allow list has only tab group rules, which leave imports be: this import isn't limited by it"
+                .to_string(),
+        );
+    }
+    notes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +255,27 @@ mod tests {
         let f = base.with_added(&[("future:x".into(), List::Allow), ("regex:(".into(), List::Deny)]);
         assert!(!f.allows("https://example.com/"));
         assert_eq!(f.unread(), ["future:x", "regex:("]);
+    }
+
+    #[test]
+    fn an_import_is_told_its_group_rules_dont_apply() {
+        let f = filter(
+            FilterMode::Allow,
+            &["group:Reading"],
+            &["group:Work"],
+            &["group:Bank"],
+        )
+        .unwrap();
+        assert_eq!(
+            import_notes(&f),
+            [
+                "group:Work, group:Bank: rules on tab groups only apply to tabs the browser extension sends, not to this import",
+                "the allow list has only tab group rules, which leave imports be: this import isn't limited by it",
+            ]
+        );
+        let f = filter(FilterMode::Allow, &["group:Reading", "domain:a.com"], &[], &[]).unwrap();
+        assert!(import_notes(&f).is_empty(), "other allow rules limit it");
+        assert!(import_notes(&filter(FilterMode::Deny, &["group:Bank"], &[], &[]).unwrap()).is_empty());
     }
 
     #[test]

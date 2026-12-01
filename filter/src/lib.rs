@@ -220,6 +220,15 @@ impl Filter {
         Rule::parse(rule).map(|(_, kept)| kept)
     }
 
+    /// Whether two rules, as they're kept (`canonical`), match the same:
+    /// the same rule, or group rules whose names differ only in case.
+    pub fn same_rule(a: &str, b: &str) -> bool {
+        match (a.strip_prefix("group:"), b.strip_prefix("group:")) {
+            (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+            _ => a == b,
+        }
+    }
+
     /// This filter's own rules, without any added before, and these added
     /// ones. One that no longer parses is left out with a warning.
     pub fn with_added(&self, added: &[(String, List)]) -> Self {

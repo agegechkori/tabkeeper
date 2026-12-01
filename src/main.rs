@@ -249,6 +249,9 @@ async fn run(cli: Cli) -> Result<()> {
                 filter::Filter::from_config(&config.filter, &allow, &deny)?,
                 &cli.out,
             )?;
+            for note in filter::import_notes(&filter) {
+                eprintln!("note: {note}");
+            }
             let text =
                 std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
             if dry_run {

@@ -83,6 +83,12 @@ describe("the lists, decided by tabkeeper's own rules in the extension", () => {
     ).toEqual([true, false, false, true, false]);
   });
 
+  it("leaves out a tab whose group isn't known while there are group rules", async () => {
+    const unknown = { url: 'https://a.example/', groupUnknown: true };
+    expect(await allowedBy(block('group:Bank'), [unknown, { url: 'https://a.example/' }])).toEqual([false, true]);
+    expect(await allowedBy(block('domain:b.example'), [unknown]), 'no group rules: no matter').toEqual([true]);
+  });
+
   it("won't guess about a rule it can't read: it stops the send", async () => {
     await expect(allowedBy(block('future:x'), tabs('https://example.com/'))).rejects.toThrow(/can't read future:x/);
   });

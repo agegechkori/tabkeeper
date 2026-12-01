@@ -1,7 +1,7 @@
 import { browser, type Browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
 import { getFilter, postPages } from '@/utils/api';
-import { groupNames, groupOf } from '@/utils/groups';
+import { groupNames, placeOf } from '@/utils/groups';
 import { allowedBy, type TabPlace } from '@/utils/matcher';
 import {
   checkWatched,
@@ -87,19 +87,23 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
     const names = await groupNames();
     const passing = await checkTabs(
       settings,
-      web.map((tab) => ({ url: tab.url!, group: groupOf(tab, names) })),
+      web.map((tab) => placeOf(tab.url!, tab, names)),
     );
     const left = new Set(passing ? web.filter((_, i) => !passing[i]) : []);
     const tabs = open.filter((tab) => !left.has(tab));
     const read = await readTabs(tabs, readTab, (done, total) => jobItem.setValue({ state: 'reading', read: done, total }));
-    // Each page goes with its tab's group, as it was when the tabs were listed.
-    read.pages.forEach((page, i) => {
-      const group = groupOf(read.tabs[i]!, names);
-      if (group) page.group = group;
-    });
     // Asked again before anything is sent: a rule may have come while the
-    // tabs were read.
-    const again = await checkTabs(settings, read.pages);
+    // tabs were read, or a tab moved to another group. Each page goes with
+    // its tab's group as it is now.
+    const [now, namesNow] = await Promise.all([
+      Promise.all(read.tabs.map((tab) => browser.tabs.get(tab.id!).catch(() => tab))),
+      groupNames(),
+    ]);
+    const places = read.pages.map((page, i) => placeOf(page.url, now[i]!, namesNow));
+    read.pages.forEach((page, i) => {
+      if (places[i]!.group) page.group = places[i]!.group;
+    });
+    const again = await checkTabs(settings, places);
     const pages = read.pages.filter((_, i) => !again || again[i]);
     const sent = read.tabs.filter((_, i) => !again || again[i]);
     const { notWeb } = read;
