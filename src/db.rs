@@ -176,6 +176,18 @@ pub struct PendingPage {
     pub id: i64,
     pub url: String,
     pub browser_title: Option<String>,
+    /// Tried before: it failed, and waits to be tried again.
+    pub tried_before: bool,
+}
+
+/// What a page sent again needs known: whether it can be tried again.
+pub struct PageRetry {
+    pub status: String,
+    /// Why it failed or was unreachable, e.g. 'not_found', and the message.
+    pub error_kind: Option<String>,
+    pub error: Option<String>,
+    /// Tried before: true of a failed page, and of one waiting again.
+    pub tried_before: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -531,7 +543,7 @@ impl Db {
             // Pages tried before (sent again after failing) after those never
             // tried, so pages that keep failing don't hold up new ones.
             .prepare(
-                "SELECT id, url, browser_title FROM pages WHERE status = 'pending'
+                "SELECT id, url, browser_title, processed_at IS NOT NULL FROM pages WHERE status = 'pending'
                  ORDER BY processed_at IS NOT NULL, id",
             )?;
         let rows = stmt.query_map([], |r| {
@@ -539,6 +551,7 @@ impl Db {
                 id: r.get(0)?,
                 url: r.get(1)?,
                 browser_title: r.get(2)?,
+                tried_before: r.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -856,14 +869,24 @@ impl Db {
             .optional()?)
     }
 
-    /// Why a page failed or was unreachable, e.g. 'not_found'; None if it
-    /// didn't, or the reason wasn't kept.
-    pub fn page_error_kind(&self, url: &str) -> Result<Option<String>> {
+    /// A page's status, why it failed if it did, and whether it was tried
+    /// before; None if it isn't in the archive.
+    pub fn page_retry(&self, url: &str) -> Result<Option<PageRetry>> {
         Ok(self
             .conn
-            .query_row("SELECT error_kind FROM pages WHERE url = ?1", [url], |r| r.get(0))
-            .optional()?
-            .flatten())
+            .query_row(
+                "SELECT status, error_kind, error, processed_at IS NOT NULL FROM pages WHERE url = ?1",
+                [url],
+                |r| {
+                    Ok(PageRetry {
+                        status: r.get(0)?,
+                        error_kind: r.get(1)?,
+                        error: r.get(2)?,
+                        tried_before: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// A page's status, its note's file name and when it was last saved.

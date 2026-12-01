@@ -136,6 +136,11 @@ pub struct RunOptions<'a> {
     pub notes: Option<NoteWriting<'a>>,
     /// Each page's result is saved through this, if given.
     pub saving: Option<&'a dyn SaveGate>,
+    /// Whether pages tried before that fail at the model again count toward
+    /// stopping the run (`MODEL_FAILURE_STREAK`): yes for `import`, where
+    /// `--retry-failed` checks a fix; not for `serve`, where tabs of pages
+    /// that keep failing are sent again and again, behind the new ones.
+    pub retried_failures_stop: bool,
 }
 
 /// Holds back saving a page that should be read again first: `tabkeeper
@@ -198,6 +203,7 @@ pub async fn process_pending<F: Fetcher, L: Llm>(
         progress_to_stderr,
         notes,
         saving,
+        retried_failures_stop,
     } = *options;
     let mut stats = Stats::default();
     let mut pending = db.pending_pages()?;
@@ -224,6 +230,7 @@ pub async fn process_pending<F: Fetcher, L: Llm>(
             semaphores: RefCell::default(),
         },
         model_failures: Cell::new(0),
+        retried_failures_stop,
         fetch_secs: Cell::new(0.0),
         model_secs: Cell::new(0.0),
         pages_cut: Cell::new(0),
@@ -344,6 +351,8 @@ struct Run<'r, F, L> {
     domains: DomainLimiter,
     /// Pages in a row that failed at the model.
     model_failures: Cell<usize>,
+    /// `RunOptions::retried_failures_stop`.
+    retried_failures_stop: bool,
     fetch_secs: Cell<f64>,
     model_secs: Cell<f64>,
     pages_cut: Cell<usize>,
@@ -554,7 +563,10 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
                 )? {
                     return Ok(Outcome::Waits);
                 }
-                let streak = self.model_failures.get() + 1;
+                // A page tried again that fails again says nothing new about
+                // the model: it doesn't count toward stopping the run.
+                let counts = !page.tried_before || self.retried_failures_stop;
+                let streak = self.model_failures.get() + usize::from(counts);
                 self.model_failures.set(streak);
                 if streak >= MODEL_FAILURE_STREAK {
                     let stop = anyhow::anyhow!(
@@ -951,6 +963,10 @@ mod tests {
     }
 
     async fn run(db: &mut Db, llm: &FakeLlm) -> Result<Stats> {
+        run_counting_retries(db, llm, true).await
+    }
+
+    async fn run_counting_retries(db: &mut Db, llm: &FakeLlm, retried_failures_stop: bool) -> Result<Stats> {
         process_pending(
             db,
             &FakeFetcher,
@@ -964,6 +980,7 @@ mod tests {
                 progress_to_stderr: false,
                 notes: None,
                 saving: None,
+                retried_failures_stop,
             },
         )
         .await
@@ -1009,6 +1026,7 @@ mod tests {
             progress_to_stderr: false,
             notes: None,
             saving: None,
+            retried_failures_stop: true,
         };
         let stats = process_pending(&mut db, &FakeFetcher, &import, &options)
             .await
@@ -1087,6 +1105,7 @@ mod tests {
             progress_to_stderr: false,
             notes: None,
             saving: None,
+            retried_failures_stop: true,
         };
         process_pending(&mut db, &FakeFetcher, &FakeLlm::new(replies), &options)
             .await
@@ -1462,6 +1481,7 @@ mod tests {
                 progress_to_stderr: false,
                 notes: None,
                 saving: None,
+                retried_failures_stop: true,
             },
         )
         .await
@@ -1510,6 +1530,7 @@ mod tests {
                 progress_to_stderr: false,
                 notes: None,
                 saving: None,
+                retried_failures_stop: true,
             },
         )
         .await
@@ -1602,6 +1623,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pages_tried_again_stop_an_import_but_not_the_server() {
+        let urls: Vec<String> = (0..6).map(|i| format!("https://site{i}.com/")).collect();
+        let tried_again = || {
+            let db = db_with(&urls.iter().map(String::as_str).collect::<Vec<_>>());
+            db.conn_execute_for_tests("UPDATE pages SET processed_at = '2026-01-01'")
+                .unwrap();
+            db
+        };
+        // `import --retry-failed` checking a fix: a model still broken stops it.
+        let err = run_counting_retries(&mut tried_again(), &FakeLlm::new(vec![Err("reject"); 6]), true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("5 pages in a row failed at the model"));
+        // `serve`, where tabs of pages that keep failing come again: it goes on.
+        let stats = run_counting_retries(&mut tried_again(), &FakeLlm::new(vec![Err("reject"); 6]), false)
+            .await
+            .unwrap();
+        assert_eq!(stats.failed, 6);
+    }
+
+    #[tokio::test]
     async fn a_success_resets_the_model_failure_count() {
         let urls: Vec<String> = (0..9).map(|i| format!("https://site{i}.com/")).collect();
         let mut db = db_with(&urls.iter().map(String::as_str).collect::<Vec<_>>());
@@ -1643,6 +1685,7 @@ mod tests {
             progress_to_stderr: false,
             notes: None,
             saving: None,
+            retried_failures_stop: true,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await
@@ -1686,6 +1729,7 @@ mod tests {
             progress_to_stderr: false,
             notes: None,
             saving: None,
+            retried_failures_stop: true,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await
@@ -1727,6 +1771,7 @@ mod tests {
             progress_to_stderr: false,
             notes: None,
             saving: None,
+            retried_failures_stop: true,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await
@@ -1758,6 +1803,7 @@ mod tests {
             progress_to_stderr: false,
             notes: None,
             saving: None,
+            retried_failures_stop: true,
         };
         let summary = process_pending(&mut db, &FakeFetcher, &llm, &options)
             .await

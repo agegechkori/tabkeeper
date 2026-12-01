@@ -164,7 +164,9 @@ struct PageOutcome {
     /// The server has what it needs of the page, so its tab isn't needed
     /// for it any more: it waits with a copy from the browser kept. Not a
     /// page archived before: the archive keeps that earlier copy, not what
-    /// the tab shows now. A duplicate says what its page's tab says.
+    /// the tab shows now; nor one tried again without this tab's copy, as
+    /// the tab may be needed should it fail again. A duplicate says what its
+    /// page's tab says.
     kept: bool,
     /// For a duplicate: the position, in the request, of the tab its page
     /// was taken from, whose outcome is the page's.
@@ -570,18 +572,22 @@ fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
         return Ok(received);
     }
     db.in_transaction(|| {
-        for Waiting { url, waits, .. } in &waiting {
+        for Waiting { url, waits, copy } in &waiting {
             match waits {
                 Waits::Added { original, title } => {
                     db.add_page(url, original, title.as_deref(), "browser")?;
                 }
                 // A page that failed is tried again (from the browser's copy,
-                // the one kept, or fetched); so is one found waiting that
+                // the one kept, or fetched); so is one sent with a copy that
                 // failed after its status was read. retry_page only changes
                 // failed and unreachable pages.
-                Waits::Retried | Waits::Already => {
+                Waits::Retried => {
                     db.retry_page(url)?;
                 }
+                Waits::Already if *copy => {
+                    db.retry_page(url)?;
+                }
+                Waits::Already => {}
             }
             // Left out, a page already waiting keeps its choice.
             if let Some(later) = tags_later {
@@ -645,7 +651,9 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
             outcomes.push(Some(PageOutcome::not_kept("filtered", None)));
             continue;
         }
-        let status = db.page_status(&url)?;
+        let known = db.page_retry(&url)?;
+        let status = known.as_ref().map(|k| k.status.clone());
+        let tried_before = known.as_ref().is_some_and(|k| k.tried_before);
         // Sent again, a page that failed or couldn't be fetched is tried
         // again: from the browser's copy if it has one (a page the server
         // couldn't fetch may work from it), else from the copy kept from
@@ -653,12 +661,14 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
         // Without the browser's copy, not a page whose failure won't change
         // that way: one not found or not HTML would fail again on every send,
         // and one behind a login could be archived as its sign-in page.
-        let retry = matches!(status.as_deref(), Some("failed" | "unreachable"))
-            && (page.html.is_some()
-                || !matches!(
-                    db.page_error_kind(&url)?.as_deref(),
-                    Some("not_found" | "blocked" | "unsupported_type")
-                ));
+        // A 429 is stored as blocked too, but passes.
+        let lasting = known.as_ref().is_some_and(|k| {
+            matches!(k.error_kind.as_deref(), Some("not_found" | "unsupported_type"))
+                || (k.error_kind.as_deref() == Some("blocked")
+                    && !k.error.as_deref().is_some_and(|e| e.contains("429")))
+        });
+        let retry =
+            matches!(status.as_deref(), Some("failed" | "unreachable")) && (page.html.is_some() || !lasting);
         if status.is_some() && status.as_deref() != Some("pending") && !retry {
             received.known += 1;
             let archived = status.as_deref() == Some("done");
@@ -678,9 +688,10 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
         let copy_kept = page.html.is_some();
         // The server has the page once it has a copy of it: this one, or
         // one an earlier request sent for a page still waiting.
-        // Not a page tried again without the tab's copy: the tab may be
-        // needed to send it loaded, should it fail again.
-        let kept = copy_kept || (!retry && fetch::saved_path(&shared.captures, &url).exists());
+        // Not a page tried again (now, or waiting since an earlier send)
+        // without the tab's copy: the tab may be needed to send it loaded,
+        // should it fail again.
+        let kept = copy_kept || (!tried_before && fetch::saved_path(&shared.captures, &url).exists());
         if let Some(mut html) = page.html {
             fetch::cut_html(&mut html);
             let copy = FetchedPage {
@@ -842,6 +853,7 @@ async fn run_once<F: Fetcher, L: Llm>(
             tags: config.tags.style,
         }),
         saving: Some(&gate),
+        retried_failures_stop: false,
     };
     let run = async {
         let summary = pipeline::process_pending(&mut *db, fetcher, llm, &options).await?;
@@ -1442,6 +1454,7 @@ mod tests {
                 tags: config.tags.style,
             }),
             saving: None,
+            retried_failures_stop: false,
         };
         pipeline::process_pending(&mut db, &fetcher, &Reader, &options)
             .await
@@ -1478,12 +1491,26 @@ mod tests {
     fn a_failed_page_sent_without_its_html_is_tried_again_only_if_that_can_help() {
         let dir = tempfile::tempdir().unwrap();
         let shared = shared(dir.path(), 7343);
-        let pages = ["https://a.example/", "https://b.example/", "https://c.example/"];
-        send(&shared, pages.iter().map(|url| page(url, None)).collect());
+        let pages = [
+            "https://a.example/",
+            "https://b.example/",
+            "https://c.example/",
+            "https://d.example/",
+        ];
+        // a was sent loaded: its copy is kept.
+        send(&shared, vec![page(pages[0], Some("<p>A</p>"))]);
+        send(&shared, pages[1..].iter().map(|url| page(url, None)).collect());
         let db = lock(&shared.db);
-        for (url, kind) in pages.iter().zip(["invalid_reply", "not_found", "blocked"]) {
+        let failures = [
+            ("invalid_reply", "the reply was cut off"),
+            ("not_found", "HTTP 404 Not Found"),
+            ("blocked", "HTTP 403 Forbidden"),
+            ("blocked", "HTTP 429 Too Many Requests"),
+        ];
+        for (url, (kind, error)) in pages.iter().zip(failures) {
             db.conn_execute_for_tests(&format!(
-                "UPDATE pages SET status = 'failed', error_kind = '{kind}', processed_at = '2026-01-01' WHERE url = '{url}'"
+                "UPDATE pages SET status = 'failed', error_kind = '{kind}', error = '{error}', \
+                 processed_at = '2026-01-01' WHERE url = '{url}'"
             ))
             .unwrap();
         }
@@ -1492,11 +1519,17 @@ mod tests {
         assert_eq!(
             again.pages,
             vec![
+                // From the copy kept, but its tab isn't taken as no longer needed.
                 outcome("retried", Some(pages[0]), false),
                 outcome("failed_before", Some(pages[1]), false),
                 outcome("failed_before", Some(pages[2]), false),
+                // A 429 passes.
+                outcome("retried", Some(pages[3]), false),
             ]
         );
+        // Sent once more while it waits: still not taken as kept.
+        let waiting = send(&shared, vec![page(pages[0], None)]);
+        assert_eq!(waiting.pages, vec![outcome("waiting", Some(pages[0]), false)]);
         // With the tab's copy, any page is tried again.
         let loaded = send(&shared, vec![page(pages[2], Some("<p>Signed in</p>"))]);
         assert_eq!(loaded.pages, vec![outcome("retried", Some(pages[2]), true)]);
@@ -1508,7 +1541,7 @@ mod tests {
             .into_iter()
             .map(|p| p.url)
             .collect();
-        assert_eq!(order, ["https://new.example/", pages[0], pages[2]]);
+        assert_eq!(order, ["https://new.example/", pages[0], pages[2], pages[3]]);
     }
 
     #[test]
