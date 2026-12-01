@@ -190,8 +190,9 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
-    let (mut config, config_path) = Config::load(cli.config.as_deref())?;
+/// The config file, or the defaults without one.
+fn load_config(explicit: Option<&Path>) -> Result<(Config, Option<PathBuf>)> {
+    let (mut config, config_path) = Config::load(explicit)?;
     // A taxonomy file named in the config is next to it, wherever you run from.
     if let (Some(taxonomy), Some(dir)) = (
         config.tags.taxonomy.as_mut(),
@@ -200,6 +201,11 @@ async fn run(cli: Cli) -> Result<()> {
     {
         *taxonomy = dir.join(&*taxonomy);
     }
+    Ok((config, config_path))
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let (mut config, config_path) = load_config(cli.config.as_deref())?;
     match cli.command {
         Command::Import {
             file,
@@ -416,14 +422,35 @@ async fn run(cli: Cli) -> Result<()> {
             deny,
             tags_later,
         } => {
-            if let Some(model) = model {
-                config.llm.model = model;
-            }
-            if tags_later {
-                config.tags.at_import = false;
-            }
-            let filter = filter::Filter::from_config(&config.filter, &allow, &deny)?;
-            server::serve(&cli.out, config, server::ServeOptions { port, lang, filter }).await?;
+            // The command line's settings, over the config's as it is now and
+            // as it's read again when it changes.
+            let over = move |mut config: Config| -> Result<(Config, filter::Filter)> {
+                if let Some(model) = &model {
+                    config.llm.model = model.clone();
+                }
+                if tags_later {
+                    config.tags.at_import = false;
+                }
+                let filter = filter::Filter::from_config(&config.filter, &allow, &deny)?;
+                Ok((config, filter))
+            };
+            // Without a config file, the one tabkeeper would read once it's made.
+            let watch = config_path.clone().or_else(config::default_path).map(|path| {
+                let explicit = cli.config.clone();
+                let over = over.clone();
+                server::WatchConfig {
+                    path,
+                    load: Box::new(move || over(load_config(explicit.as_deref())?.0)),
+                }
+            });
+            let (config, filter) = over(config)?;
+            let options = server::ServeOptions {
+                port,
+                lang,
+                filter,
+                watch,
+            };
+            server::serve(&cli.out, config, options).await?;
         }
         Command::ReviseTags { yes, taxonomy } => {
             if taxonomy.is_some() {
