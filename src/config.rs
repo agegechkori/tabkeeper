@@ -244,7 +244,7 @@ pub const THINKING_OFF: (&str, &str) = ("reasoning_effort", "none");
 impl LlmConfig {
     /// The fields merged into every request: the config's, and, on Ollama,
     /// thinking off (`reasoning_effort = "none"`, `THINKING_OFF`) unless they
-    /// say how the model thinks (`reasoning_effort`, `reasoning` or `think`).
+    /// say how the model thinks (`reasoning_effort`, `reasoning`, or `think` other than false).
     /// Thinking models such as qwen3 then answer many times faster and within
     /// `max_output_tokens`; models that don't think ignore it. Elsewhere
     /// nothing, as some APIs reject the field. An empty table
@@ -260,11 +260,15 @@ impl LlmConfig {
     /// Whether tabkeeper turns thinking off itself (`extra_body`), rather than
     /// the config saying how the model thinks.
     pub fn thinking_off_by_default(&self) -> bool {
+        // `think = false` isn't a choice here: Ollama's OpenAI-style API,
+        // which tabkeeper uses, ignores `think`, so thinking stays off.
         let says = |body: &serde_json::Map<String, serde_json::Value>| {
             body.is_empty()
-                || ["reasoning_effort", "reasoning", "think"]
-                    .iter()
-                    .any(|k| body.contains_key(*k))
+                || body.contains_key("reasoning_effort")
+                || body.contains_key("reasoning")
+                || body
+                    .get("think")
+                    .is_some_and(|think| think != &serde_json::Value::Bool(false))
         };
         self.is_ollama() && !self.extra_body_set.as_ref().is_some_and(says)
     }

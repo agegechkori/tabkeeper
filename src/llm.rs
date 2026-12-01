@@ -209,6 +209,9 @@ impl OpenAiCompatible {
             body.as_object_mut()
                 .map(|b| b.remove(crate::config::THINKING_OFF.0));
         }
+        // The refusal of the switch this request carried, while it's sent
+        // again without it: taken as the server's only if that resend works.
+        let mut dropped_switch: Option<String> = None;
         let mut attempt = 0;
         let mut timed_out;
         let (text, elapsed) = loop {
@@ -239,20 +242,28 @@ impl OpenAiCompatible {
                         }
                         Ok(text) => {
                             if status.is_success() {
+                                if let Some(refusal) = dropped_switch.take()
+                                    && !self.thinking_switch_refused.swap(true, Relaxed)
+                                {
+                                    eprintln!(
+                                        "warning: {url} refused reasoning_effort = \"none\" ({refusal}); requests go \
+                                         without it, so a model that thinks will think. Set reasoning_effort in \
+                                         [llm.extra_body] (or [reconcile.extra_body] for the review) to choose."
+                                    );
+                                }
                                 break (text, started.elapsed());
                             }
                             // An older Ollama, or another server at its port, may
-                            // refuse the switch tabkeeper added: it goes, once.
-                            if added_switch && refuses_thinking_switch(status.as_u16(), &text, &body) {
-                                if !self.thinking_switch_refused.swap(true, Relaxed) {
-                                    eprintln!(
-                                        "warning: {url} refused reasoning_effort = \"none\" ({}); requests go without it, \
-                                         so a model that thinks will think. Set [llm.extra_body] in the config to choose.",
-                                        snippet(&text)
-                                    );
-                                }
+                            // refuse the switch tabkeeper added: the request goes
+                            // again without it, and if that works, so do the rest.
+                            if added_switch
+                                && dropped_switch.is_none()
+                                && refuses_thinking_switch(status.as_u16(), &text, &body)
+                            {
+                                dropped_switch = Some(snippet(&text));
                                 body.as_object_mut()
                                     .map(|b| b.remove(crate::config::THINKING_OFF.0));
+                                self.usage.update(|u| u.retries += 1);
                                 continue;
                             }
                             let message = format!("LLM server returned HTTP {status}: {}", snippet(&text));
@@ -525,12 +536,22 @@ pub fn summary_schema() -> Value {
     })
 }
 
-/// Whether a server's answer refuses the thinking switch the request carries.
+/// Whether a server's answer refuses the thinking switch the request carries:
+/// it names the field, or the value as Ollama words it. Whether it was the
+/// switch shows when the request is sent again without it.
 fn refuses_thinking_switch(status: u16, answer: &str, body: &Value) -> bool {
     let answer = answer.to_ascii_lowercase();
-    status == 400
+    matches!(status, 400 | 422)
         && body.get(crate::config::THINKING_OFF.0).is_some()
-        && (answer.contains("reasoning") || answer.contains("think"))
+        && [
+            "reasoning_effort",
+            "reasoning effort",
+            "think value",
+            "invalid reasoning",
+            "does not support thinking",
+        ]
+        .iter()
+        .any(|refusal| answer.contains(refusal))
 }
 
 #[cfg(test)]
@@ -988,6 +1009,11 @@ mod tests {
         );
         assert_eq!(effort("[llm.extra_body]\nthink = true"), None);
         assert_eq!(
+            effort("[llm.extra_body]\nthink = false"),
+            none,
+            "the API tabkeeper uses ignores think"
+        );
+        assert_eq!(
             effort("[llm]\nextra_body = {}"),
             None,
             "an empty table lets it think"
@@ -1017,6 +1043,15 @@ mod tests {
             !refuses_thinking_switch(400, "prompt too long", &with),
             "another 400"
         );
+        assert!(
+            !refuses_thinking_switch(400, "context window exceeded, model=phi4-reasoning", &with),
+            "a 400 that only names a thinking model"
+        );
+        assert!(refuses_thinking_switch(
+            422,
+            "reasoning_effort: Input should be 'low'",
+            &with
+        ));
         assert!(!refuses_thinking_switch(500, refusal, &with));
         assert!(
             !refuses_thinking_switch(400, refusal, &serde_json::json!({})),
