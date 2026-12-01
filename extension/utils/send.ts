@@ -136,6 +136,11 @@ export interface ClosingPlan<T> {
    */
   fetched: number;
   /**
+   * Tabs that close once the server has them, of pages that failed and are tried again from a copy
+   * kept before: they stay open, as they may be needed should the page fail again.
+   */
+  retried: number;
+  /**
    * Tabs of one page whose addresses differ after '#': they can show different things (a web
    * app's views), and the archive keeps one copy of a page, so they stay open.
    */
@@ -160,7 +165,7 @@ export function planClosing<T extends TabInfo>(
   close: CloseWhen,
   closePinned: boolean,
 ): ClosingPlan<T> {
-  const plan: ClosingPlan<T> = { now: [], later: [], archived: 0, fetched: 0, views: 0 };
+  const plan: ClosingPlan<T> = { now: [], later: [], archived: 0, fetched: 0, retried: 0, views: 0 };
   if (close === 'never' || !pages || pages.length !== tabs.length) return plan;
   // A page another tab gave its copy of, maybe in another request, is kept.
   const keptKeys = new Set(pages.filter((p) => p.kept && p.key).map((p) => p.key));
@@ -188,6 +193,7 @@ export function planClosing<T extends TabInfo>(
       if (page.kept || keptKeys.has(sent.key)) plan.now.push({ tab, key: sent.key });
       // Archived from the web while this send went on: the archive keeps that copy.
       else if (archivedHere) plan.archived += 1;
+      else if (page.outcome === 'retried') plan.retried += 1;
       else plan.fetched += 1;
     } else {
       plan.later.push({ tab, key: sent.key });
@@ -210,12 +216,13 @@ export interface ClosingCounts {
   refused: number;
   archived: number;
   fetched: number;
+  retried: number;
   views: number;
 }
 
 /** What closing did, to follow `describe`. */
 export function describeClosing(
-  { closed, later, inUse, asks, last, refused, archived, fetched, views }: ClosingCounts,
+  { closed, later, inUse, asks, last, refused, archived, fetched, retried, views }: ClosingCounts,
   told: boolean,
 ): string {
   if (!told) return " This tabkeeper doesn't say which tabs it has, so none were closed: update it to close tabs.";
@@ -232,6 +239,8 @@ export function describeClosing(
       `${count(archived, 'tab stays', 'tabs stay')} open: ${archived === 1 ? 'its page was' : 'their pages were'} already archived, and the archive keeps that copy.`,
     fetched > 0 &&
       `${count(fetched, 'tab stays', 'tabs stay')} open: the browser couldn't give ${fetched === 1 ? 'its page' : 'their pages'}, so tabkeeper fetches ${fetched === 1 ? 'it' : 'them'} itself.`,
+    retried > 0 &&
+      `${count(retried, 'tab stays', 'tabs stay')} open: ${retried === 1 ? 'its page is' : 'their pages are'} tried again without ${retried === 1 ? 'it' : 'them'}, and ${retried === 1 ? 'it' : 'they'} may be needed should ${retried === 1 ? 'it' : 'they'} fail again.`,
     views > 0 &&
       `${count(views, 'tab stays', 'tabs stay')} open: tabs of one page whose addresses differ after # can show different things, and the archive keeps one copy of a page.`,
   ].filter(Boolean);
@@ -272,14 +281,23 @@ export function describe(received: Received, notWeb: number, sent: number): stri
   // Pages that failed, and weren't tried again for want of the browser's copy
   // (a page not found, behind a login or not HTML; with an older tabkeeper,
   // any), are counted as known; they aren't archived.
-  const failedBefore = received.pages?.filter((page) => page.outcome === 'failed_before').length ?? 0;
-  const archived = received.known - failedBefore;
+  const failed = received.pages?.filter((page) => page.outcome === 'failed_before') ?? [];
+  const because = (reason?: string) => failed.filter((page) => page.reason === reason).length;
+  const archived = received.known - failed.length;
+  const login = because('blocked');
+  const missing = because('not_found');
+  const notHtml = because('unsupported_type');
+  const other = failed.length - login - missing - notHtml;
+  const them = (n: number) => (n === 1 ? 'it' : 'them');
   const parts = [
     received.added && `${received.added} new`,
     received.retried && `${received.retried} that had failed, tried again`,
     received.waiting && `${received.waiting} already waiting`,
     archived && `${archived} already archived`,
-    failedBefore && `${failedBefore} that had failed, not tried again without the page (send them again with the tabs loaded)`,
+    login && `${login} behind a login, not tried again without the page (send ${them(login)} again with the ${login === 1 ? 'tab' : 'tabs'} loaded)`,
+    missing && `${missing} not found before, not tried again`,
+    notHtml && count(notHtml, 'page tabkeeper can\'t read, such as a PDF', 'pages tabkeeper can\'t read, such as PDFs'),
+    other && `${other} that had failed, not tried again without the page (send ${them(other)} again with the ${other === 1 ? 'tab' : 'tabs'} loaded)`,
     received.duplicates && count(received.duplicates, 'duplicate', 'duplicates'),
     received.filtered && `${received.filtered} skipped by your filter`,
     received.not_web && `${received.not_web} not web pages`,

@@ -197,6 +197,10 @@ struct PageOutcome {
     /// was taken from, whose outcome is the page's.
     #[serde(skip_serializing_if = "Option::is_none")]
     same_as: Option<usize>,
+    /// For failed_before: why it failed ('not_found', 'blocked',
+    /// 'unsupported_type'), so the extension can say what would help.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 impl PageOutcome {
@@ -206,6 +210,7 @@ impl PageOutcome {
             key,
             kept: false,
             same_as: None,
+            reason: None,
         }
     }
 }
@@ -722,6 +727,11 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
                 key: Some(url.clone()),
                 kept: false,
                 same_as: None,
+                reason: if archived {
+                    None
+                } else {
+                    known.as_ref().and_then(|k| k.error_kind.clone())
+                },
             }));
             continue;
         }
@@ -731,9 +741,20 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
         // The server has the page once it has a copy of it: this one, or
         // one an earlier request sent for a page still waiting.
         // Not a page tried again (now, or waiting since an earlier send)
-        // without the tab's copy: the tab may be needed to send it loaded,
-        // should it fail again.
-        let kept = copy_kept || (!tried_before && fetch::saved_path(&shared.captures, &url).exists());
+        // from the copy of a try that failed: the tab may be needed to send
+        // it loaded, should it fail again. A copy sent since that try, by a
+        // send that tried it again, is the tab's own, though.
+        let saved = fetch::saved_path(&shared.captures, &url);
+        let fresh_copy = known
+            .as_ref()
+            .and_then(|k| k.processed_at.as_deref())
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| {
+                std::fs::metadata(&saved)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|written| written > SystemTime::from(at))
+            });
+        let kept = copy_kept || (saved.exists() && (!tried_before || fresh_copy));
         if let Some(mut html) = page.html {
             fetch::cut_html(&mut html);
             let copy = FetchedPage {
@@ -767,6 +788,7 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
             key: Some(url.clone()),
             kept,
             same_as: None,
+            reason: None,
         }));
         waiting.push(Waiting {
             url,
@@ -782,6 +804,7 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
             key: of.key.clone(),
             kept: of.kept,
             same_as: Some(first),
+            reason: None,
         });
     }
     received.pages = outcomes
@@ -1274,6 +1297,15 @@ mod tests {
             key: key.map(Into::into),
             kept,
             same_as: None,
+            reason: None,
+        }
+    }
+
+    /// A page that failed, not tried again without its tab's copy.
+    fn failed_before(key: &str, reason: &str) -> PageOutcome {
+        PageOutcome {
+            reason: Some(reason.into()),
+            ..outcome("failed_before", Some(key), false)
         }
     }
 
@@ -1703,7 +1735,7 @@ mod tests {
         for (url, (kind, error)) in pages.iter().zip(failures) {
             db.conn_execute_for_tests(&format!(
                 "UPDATE pages SET status = 'failed', error_kind = '{kind}', error = '{error}', \
-                 processed_at = '2026-01-01' WHERE url = '{url}'"
+                 processed_at = '2099-01-01T00:00:00Z' WHERE url = '{url}'"
             ))
             .unwrap();
         }
@@ -1714,8 +1746,8 @@ mod tests {
             vec![
                 // From the copy kept, but its tab isn't taken as no longer needed.
                 outcome("retried", Some(pages[0]), false),
-                outcome("failed_before", Some(pages[1]), false),
-                outcome("failed_before", Some(pages[2]), false),
+                failed_before(pages[1], "not_found"),
+                failed_before(pages[2], "blocked"),
                 // A 429 passes.
                 outcome("retried", Some(pages[3]), false),
             ]
@@ -1723,6 +1755,15 @@ mod tests {
         // Sent once more while it waits: still not taken as kept.
         let waiting = send(&shared, vec![page(pages[0], None)]);
         assert_eq!(waiting.pages, vec![outcome("waiting", Some(pages[0]), false)]);
+        // But a copy sent after the failed try is the tab's own: kept.
+        lock(&shared.db)
+            .conn_execute_for_tests(&format!(
+                "UPDATE pages SET processed_at = '2000-01-01T00:00:00Z' WHERE url = '{}'",
+                pages[0]
+            ))
+            .unwrap();
+        let fresh = send(&shared, vec![page(pages[0], None)]);
+        assert_eq!(fresh.pages, vec![outcome("waiting", Some(pages[0]), true)]);
         // With the tab's copy, any page is tried again.
         let loaded = send(&shared, vec![page(pages[2], Some("<p>Signed in</p>"))]);
         assert_eq!(loaded.pages, vec![outcome("retried", Some(pages[2]), true)]);

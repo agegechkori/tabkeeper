@@ -191,6 +191,8 @@ pub struct PageRetry {
     pub error: Option<String>,
     /// Tried before: true of a failed page, and of one waiting again.
     pub tried_before: bool,
+    /// When it was last saved (RFC 3339), if it was.
+    pub processed_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -878,7 +880,7 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT status, error_kind, error, processed_at IS NOT NULL FROM pages WHERE url = ?1",
+                "SELECT status, error_kind, error, processed_at IS NOT NULL, processed_at FROM pages WHERE url = ?1",
                 [url],
                 |r| {
                     Ok(PageRetry {
@@ -886,6 +888,7 @@ impl Db {
                         error_kind: r.get(1)?,
                         error: r.get(2)?,
                         tried_before: r.get(3)?,
+                        processed_at: r.get(4)?,
                     })
                 },
             )

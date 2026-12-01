@@ -119,6 +119,10 @@ group('describe', () => {
       'Sent 3 tabs: 1 already archived, 2 that had failed, not tried again without the page (send them again with the tabs loaded).',
     );
     expect(describe(received({ retried: 2 }), 0, 2)).toBe('Sent 2 tabs: 2 that had failed, tried again.');
+    const why = (reason: string) => ({ outcome: 'failed_before', key: 'https://a.example/', kept: false, reason });
+    expect(describe(received({ known: 3, pages: [why('blocked'), why('not_found'), why('unsupported_type')] }), 0, 3)).toBe(
+      "Sent 3 tabs: 1 behind a login, not tried again without the page (send it again with the tab loaded), 1 not found before, not tried again, 1 page tabkeeper can't read, such as a PDF.",
+    );
   });
 
   it('says what happened to the tabs', () => {
@@ -212,7 +216,7 @@ group('planClosing', () => {
   const ids = (list: { tab: TabInfo }[]) => list.map(({ tab }) => tab.id);
 
   it('closes nothing when told never, or without the answer tab by tab', () => {
-    const nothing = { now: [], later: [], archived: 0, fetched: 0, views: 0 };
+    const nothing = { now: [], later: [], archived: 0, fetched: 0, retried: 0, views: 0 };
     expect(planClosing(tabs, pages, 'never', true)).toEqual(nothing);
     expect(planClosing(tabs, undefined, 'kept', true)).toEqual(nothing);
     expect(planClosing(tabs, pages.slice(1), 'kept', true)).toEqual(nothing);
@@ -246,7 +250,7 @@ group('planClosing', () => {
   });
 
   it('says what closing did', () => {
-    const none = { closed: 0, later: 0, inUse: 0, asks: 0, last: 0, refused: 0, archived: 0, fetched: 0, views: 0 };
+    const none = { closed: 0, later: 0, inUse: 0, asks: 0, last: 0, refused: 0, archived: 0, fetched: 0, retried: 0, views: 0 };
     expect(describeClosing({ ...none, closed: 2 }, true)).toBe(' Closed 2 tabs.');
     expect(describeClosing({ ...none, closed: 1, later: 3 }, true)).toBe(' Closed 1 tab. 3 tabs close once archived.');
     expect(describeClosing({ ...none, inUse: 1 }, true)).toBe(' 1 tab stays open: you switched to it after sending it.');
@@ -262,6 +266,9 @@ group('planClosing', () => {
     );
     expect(describeClosing({ ...none, fetched: 1 }, true)).toBe(
       " 1 tab stays open: the browser couldn't give its page, so tabkeeper fetches it itself.",
+    );
+    expect(describeClosing({ ...none, retried: 2 }, true)).toBe(
+      ' 2 tabs stay open: their pages are tried again without them, and they may be needed should they fail again.',
     );
     expect(describeClosing({ ...none, views: 2 }, true)).toBe(
       ' 2 tabs stay open: tabs of one page whose addresses differ after # can show different things, and the archive keeps one copy of a page.',
