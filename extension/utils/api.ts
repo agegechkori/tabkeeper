@@ -27,7 +27,8 @@ export interface Received {
 /** What became of one sent page (the server's `PageOutcome`). */
 export interface PageOutcome {
   /**
-   * added, retried or waiting (it waits to be archived); archived (already); failed_before;
+   * added, retried or waiting (it waits to be archived); archived (already); failed_before (an older
+   * tabkeeper: it failed, and wasn't tried again without the page's HTML);
    * duplicate; filtered; not_web; invalid.
    */
   outcome: string;
