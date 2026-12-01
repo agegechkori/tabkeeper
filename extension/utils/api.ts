@@ -6,6 +6,8 @@ export interface SentPage {
   url: string;
   title?: string;
   html?: string;
+  /** The name of its tab's group, for the lists' group rules. Left out for a tab in no group. */
+  group?: string;
 }
 
 /** What became of the pages of a request (the server's `Received`). */

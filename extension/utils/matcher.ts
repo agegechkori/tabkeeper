@@ -34,11 +34,20 @@ function matcher(): Promise<Exports> {
   return loading;
 }
 
-/** Whether the rules let each address through, in order. An address that isn't a web page passes. */
-export async function allowedBy(rules: FilterRule[], urls: string[]): Promise<boolean[]> {
-  if (urls.length === 0) return [];
+/** A tab as the rules ask about it: its address, and the name of its group if it's in one. */
+export interface TabPlace {
+  url: string;
+  group?: string;
+}
+
+/** Whether the rules let each tab through, in order. A tab that isn't on a web page passes. */
+export async function allowedBy(rules: FilterRule[], tabs: TabPlace[]): Promise<boolean[]> {
+  if (tabs.length === 0) return [];
   const wasm = await matcher();
-  const input = new TextEncoder().encode(JSON.stringify({ rules: rules.map(({ rule, list }) => ({ rule, list })), urls }));
+  const input = new TextEncoder().encode(JSON.stringify({
+      rules: rules.map(({ rule, list }) => ({ rule, list })),
+      tabs: tabs.map(({ url, group }) => ({ url, group: group ?? null })),
+    }));
   // Unsigned: past 2 GiB of memory, JavaScript would read them as negative.
   const ptr = wasm.alloc(input.length) >>> 0;
   new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);

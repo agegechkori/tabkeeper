@@ -98,6 +98,9 @@ rules = [
   # "glob:https://*.corp.internal/*",
   # "regex:^https://mail\\.google\\.com/",
   # "prefix:http://localhost",
+  # "group:Bank",                       # the tabs of the browser's tab group
+  #                                     # of that name (case aside); imports
+  #                                     # aren't in tabs, so it leaves them be
 ]
 
 [reconcile]

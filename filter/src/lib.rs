@@ -1,4 +1,5 @@
-//! tabkeeper's URL rules (`domain:`, `page:`, `glob:`, `regex:`, `prefix:`)
+//! tabkeeper's URL rules (`domain:`, `page:`, `glob:`, `regex:`, `prefix:`,
+//! and `group:` for a browser's tab group)
 //! and its address normalization, in one place: the server uses them, and
 //! the browser extension runs them as WebAssembly (`wasm`), so both decide
 //! the same way.
@@ -18,7 +19,8 @@ use url::Url;
 /// `page:https://example.com/a` (that page only, as tabkeeper writes its
 /// address: no `#` part, no tracking parameters),
 /// `glob:https://*.corp.internal/*`, `regex:^https://mail\.google\.com/` or
-/// `prefix:http://localhost`.
+/// `prefix:http://localhost`, or `group:Work`: the tabs of the browser's tab
+/// group of that name (case aside), which only a tab can be in (`Found`).
 #[derive(Debug)]
 enum Rule {
     Domain(String),
@@ -26,6 +28,8 @@ enum Rule {
     Glob(GlobMatcher),
     Regex(Regex),
     Prefix(String),
+    /// A tab group's name, trimmed, as written.
+    Group(String),
     /// An allow rule this version can't read: it lets nothing through,
     /// rather than leave the allow list empty, which would let all through.
     Never,
@@ -36,7 +40,7 @@ impl Rule {
     /// tabkeeper writes its address.
     fn parse(text: &str) -> Result<(Self, String)> {
         let (kind, value) = text.split_once(':').with_context(|| {
-            format!("filter rule {text:?} needs a kind: domain:, page:, glob:, regex: or prefix:")
+            format!("filter rule {text:?} needs a kind: domain:, page:, glob:, regex:, prefix: or group:")
         })?;
         let (kind, value) = (kind.trim(), value.trim());
         if value.is_empty() {
@@ -55,8 +59,9 @@ impl Rule {
             ),
             "regex" => Self::Regex(Regex::new(value).with_context(|| format!("filter rule {text:?}"))?),
             "prefix" => Self::Prefix(prefix(text, value)?),
+            "group" => Self::Group(value.to_string()),
             other => bail!(
-                "unknown filter rule kind {other:?} in {text:?}; use domain:, page:, glob:, regex: or prefix:"
+                "unknown filter rule kind {other:?} in {text:?}; use domain:, page:, glob:, regex:, prefix: or group:"
             ),
         };
         let kept = match &rule {
@@ -68,8 +73,18 @@ impl Rule {
         Ok((rule, kept))
     }
 
-    fn matches(&self, url: &str, host: &str) -> bool {
+    /// Whether the rule asks about where a page was found, not its address.
+    fn is_group(&self) -> bool {
+        matches!(self, Self::Group(_))
+    }
+
+    /// Whether the rule matches. A group rule matches only a tab in that
+    /// group.
+    fn matches(&self, url: &str, host: &str, found: Found) -> bool {
         match self {
+            Self::Group(name) => {
+                matches!(found, Found::InTab(Some(group)) if same_group(group, name))
+            }
             Self::Domain(domain) => host == domain || host.ends_with(&format!(".{domain}")),
             Self::Page(page) => url == page,
             Self::Glob(glob) => glob.is_match(url),
@@ -78,6 +93,22 @@ impl Rule {
             Self::Never => false,
         }
     }
+}
+
+/// Whether a tab group's name is the rule's: trimmed, case aside.
+fn same_group(group: &str, name: &str) -> bool {
+    group.trim().to_lowercase() == name.to_lowercase()
+}
+
+/// Where a page was found, which `group:` rules ask about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found<'a> {
+    /// Not in a browser tab (an import), or not known: group rules are left
+    /// out, so an allow list of group rules alone lets it through.
+    Elsewhere,
+    /// In a browser tab, in the tab group of this name or in none (`None`,
+    /// as for a group without a name).
+    InTab(Option<&'a str>),
 }
 
 /// A domain rule's domain as hosts are written: lower case, `xn--` for
@@ -220,12 +251,26 @@ impl Filter {
         &self.entries
     }
 
+    /// Whether the rules let a page at this address through, found
+    /// elsewhere than in a tab (`Found::Elsewhere`).
     pub fn allows(&self, url: &str) -> bool {
+        self.allows_found(url, Found::Elsewhere)
+    }
+
+    /// Whether the rules let a page at this address through, found there.
+    /// Found elsewhere than in a tab, group rules are left out.
+    pub fn allows_found(&self, url: &str, found: Found) -> bool {
         let host = Url::parse(url)
             .ok()
             .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
             .unwrap_or_default();
-        (self.allow.is_empty() || self.allow.iter().any(|r| r.matches(url, &host)))
-            && !self.deny.iter().any(|r| r.matches(url, &host))
+        let asked = |r: &&Rule| found != Found::Elsewhere || !r.is_group();
+        let mut allow = self.allow.iter().filter(asked).peekable();
+        (allow.peek().is_none() || allow.any(|r| r.matches(url, &host, found)))
+            && !self
+                .deny
+                .iter()
+                .filter(asked)
+                .any(|r| r.matches(url, &host, found))
     }
 }

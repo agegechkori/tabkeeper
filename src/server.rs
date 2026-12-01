@@ -38,9 +38,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::config::Config;
-use crate::db::Db;
+use crate::db::{self, Db};
 use crate::fetch::{self, CapturedFetcher, FetchedPage, Fetcher};
-use crate::filter::{Filter, List};
+use crate::filter::{Filter, Found, List};
 use crate::llm::{LangMode, Llm};
 use crate::pipeline::{self, Stop};
 use crate::render;
@@ -145,6 +145,17 @@ struct SentPage {
     /// The page's HTML as the browser has it. Without it, the page is fetched.
     #[serde(default)]
     html: Option<String>,
+    /// The name of its tab's group, for `group:` filter rules. Left out for
+    /// a tab in no group, or in one without a name.
+    #[serde(default)]
+    group: Option<String>,
+}
+
+impl SentPage {
+    /// Its tab's group, as `tab_group` keeps it: '' for none.
+    fn tab_group(&self) -> &str {
+        self.group.as_deref().map_or("", str::trim)
+    }
 }
 
 /// What became of the pages of a request.
@@ -543,8 +554,8 @@ async fn change_filter(shared: Arc<Shared>, request: RuleRequest, add: bool) -> 
             // browser's copy.
             let blocks = Filter::default().with_added(&[(rule.clone(), List::Deny)]);
             let mut forgotten = Vec::new();
-            for url in db.urls_that_may_read_a_copy()? {
-                if !blocks.allows(&url) {
+            for (url, group) in db.urls_that_may_read_a_copy()? {
+                if !blocks.allows_found(&url, db::found(group.as_deref())) {
                     db.forget_pending_page(&url)?;
                     forgotten.push(url);
                 }
@@ -585,6 +596,8 @@ enum Waits {
 /// A sent page that is to wait, once its copy is kept.
 struct Waiting {
     url: String,
+    /// Its tab's group (`SentPage::tab_group`).
+    group: String,
     waits: Waits,
     /// The browser's copy was kept.
     copy: bool,
@@ -619,10 +632,20 @@ fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
         return Ok(received);
     }
     db.in_transaction(|| {
-        for Waiting { url, waits, copy } in &waiting {
+        for Waiting {
+            url,
+            group,
+            waits,
+            copy,
+        } in &waiting
+        {
+            // As long as it waits, rules on tab groups ask about the tab of
+            // the send that made it wait. A page already waiting, sent again
+            // without a copy, keeps its own.
             match waits {
                 Waits::Added { original, title } => {
                     db.add_page(url, original, title.as_deref(), "browser")?;
+                    db.set_tab_group(url, group)?;
                 }
                 // A page that failed is tried again (from the browser's copy,
                 // the one kept, or fetched); so is one sent with a copy that
@@ -630,9 +653,11 @@ fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
                 // failed and unreachable pages.
                 Waits::Retried => {
                     db.retry_page(url)?;
+                    db.set_tab_group(url, group)?;
                 }
                 Waits::Already if *copy => {
                     db.retry_page(url)?;
+                    db.set_tab_group(url, group)?;
                 }
                 Waits::Already => {}
             }
@@ -693,7 +718,8 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
             outcomes.push(None);
             continue;
         }
-        if !filter.allows(&url) {
+        let group = page.tab_group().to_string();
+        if !filter.allows_found(&url, db::found(Some(&group))) {
             received.filtered += 1;
             outcomes.push(Some(PageOutcome::not_kept("filtered", None)));
             continue;
@@ -792,6 +818,7 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
         }));
         waiting.push(Waiting {
             url,
+            group,
             waits,
             copy: copy_kept,
         });
@@ -1176,7 +1203,12 @@ struct NewerCopies<'a, F> {
 }
 
 impl<F: Fetcher> pipeline::SaveGate for NewerCopies<'_, F> {
-    fn try_save(&self, url: &str, save: &mut dyn FnMut() -> Result<()>) -> Option<Result<bool>> {
+    fn try_save(
+        &self,
+        url: &str,
+        found: Found,
+        save: &mut dyn FnMut() -> Result<()>,
+    ) -> Option<Result<bool>> {
         let _http = match self.shared.db.try_lock() {
             Ok(held) => held,
             Err(TryLockError::Poisoned(held)) => held.into_inner(),
@@ -1187,7 +1219,7 @@ impl<F: Fetcher> pipeline::SaveGate for NewerCopies<'_, F> {
             return Some(Ok(false));
         }
         // Left out by a rule added since the run started: not archived.
-        if !current_filter(self.shared).allows(url) {
+        if !current_filter(self.shared).allows_found(url, found) {
             return Some(Ok(false));
         }
         Some(save().map(|()| true))
@@ -1197,8 +1229,8 @@ impl<F: Fetcher> pipeline::SaveGate for NewerCopies<'_, F> {
         drop(lock(&self.shared.db));
     }
 
-    fn wanted(&self, url: &str) -> bool {
-        current_filter(self.shared).allows(url)
+    fn wanted(&self, url: &str, found: Found) -> bool {
+        current_filter(self.shared).allows_found(url, found)
     }
 }
 
@@ -1222,7 +1254,7 @@ pub(crate) fn forget_captures(db: &Db, captures: &Path, before: SystemTime) -> R
     let needed: HashSet<std::ffi::OsString> = db
         .urls_that_may_read_a_copy()?
         .iter()
-        .filter_map(|url| {
+        .filter_map(|(url, _)| {
             fetch::saved_path(captures, url)
                 .file_name()
                 .map(ToOwned::to_owned)
@@ -1321,6 +1353,14 @@ mod tests {
             url: url.into(),
             title: Some(format!("Tab {url}")),
             html: html.map(Into::into),
+            group: None,
+        }
+    }
+
+    fn in_group(url: &str, group: &str) -> SentPage {
+        SentPage {
+            group: Some(group.into()),
+            ..page(url, Some("<p>Text</p>"))
         }
     }
 
@@ -2383,6 +2423,63 @@ mod tests {
                 html: "<p>Text</p>".into(),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn group_rules_ask_about_the_tab_a_page_was_sent_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(shared(dir.path(), 7343));
+        let status = |url: &str| lock(&shared.db).page_status(url).unwrap();
+        add_filter_rule(State(Arc::clone(&shared)), rule("group:Bank", List::Deny)).await;
+        let received = send(
+            &shared,
+            vec![
+                in_group("https://a.example/", " bank "),
+                in_group("https://b.example/", "Work"),
+            ],
+        );
+        assert_eq!((received.filtered, received.added), (1, 1));
+        assert_eq!(status("https://a.example/"), None);
+        // Waiting from a group a block rule then covers: it goes.
+        add_filter_rule(State(Arc::clone(&shared)), rule("group:work", List::Deny)).await;
+        assert_eq!(
+            status("https://b.example/"),
+            None,
+            "a waiting page of a blocked group goes"
+        );
+        assert_eq!(captures(&shared), 0);
+
+        // An allow rule on a group: a page waits with its tab's group, and
+        // the run asks about it, not about the page's address alone.
+        send(
+            &shared,
+            vec![
+                in_group("https://c.example/", "Reading"),
+                page("https://d.example/", Some("<p>D</p>")),
+            ],
+        );
+        lock(&shared.db)
+            .add_page("https://e.example/", "https://e.example/", None, "import")
+            .unwrap();
+        add_filter_rule(State(Arc::clone(&shared)), rule("group:Reading", List::Allow)).await;
+        add_filter_rule(State(Arc::clone(&shared)), rule("domain:e.example", List::Allow)).await;
+        let stats = run_with(&shared, dir.path(), &Offline::default()).await;
+        assert_eq!(
+            status("https://c.example/").as_deref(),
+            Some("done"),
+            "its tab's group is allowed"
+        );
+        assert_eq!(
+            status("https://d.example/").as_deref(),
+            Some("pending"),
+            "a tab in no group isn't, so it waits"
+        );
+        assert_eq!(
+            status("https://e.example/").as_deref(),
+            Some("unreachable"),
+            "imported: tried, as the other allow rule covers it"
+        );
+        assert_eq!(stats.done, 1);
     }
 
     #[tokio::test]

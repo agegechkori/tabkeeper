@@ -48,7 +48,7 @@ With thousands of tabs, most are discarded or unloaded by the browser, so page c
 
 ### Filter and dedupe
 - Browser-internal and local schemes are always skipped: `chrome://`, `edge://`, `about:`, `file://`, extension pages.
-- `[filter] mode = "allow" | "deny"`. Rules can be `domain:` (subdomains included), `glob:`, `regex:` or `prefix:`. `--allow` and `--deny` flags add rules for a single run.
+- `[filter] mode = "allow" | "deny"`. Rules can be `domain:` (subdomains included), `page:`, `glob:`, `regex:`, `prefix:` or `group:` (a browser tab group, by name: it asks only about tabs the extension sends, so imports aren't held to it). `--allow` and `--deny` flags add rules for a single run.
 - URLs are normalised before deduplication: tracking parameters (`utm_*`, `fbclid`, …) and the fragment are removed.
 
 ### Fetch and extract

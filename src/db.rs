@@ -8,7 +8,7 @@ use crate::tags::TagRow;
 mod review;
 pub use review::{AnalyzedPage, PageTags, SplitPart, TagChange, TagInfo};
 
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 
 /// Added in version 6: the tag review.
 const REVIEW_TABLES: &str = "
@@ -68,6 +68,11 @@ CREATE TABLE filter_rules (
     added_at TEXT NOT NULL,
     PRIMARY KEY (rule, list)
 );";
+
+/// Added in version 13: where the browser sent the page from, for `group:`
+/// filter rules: the name of its tab's group, or '' for a tab in no group.
+/// NULL for a page not sent from a tab (an import).
+const TAB_GROUP_COLUMN: &str = "ALTER TABLE pages ADD COLUMN tab_group TEXT;";
 
 /// Added in version 5: the page's own title, as in the browser tab or its
 /// HTML <title>, shown next to the model's title.
@@ -181,6 +186,26 @@ pub struct PendingPage {
     /// It failed at the model last time (an invalid reply, a request the
     /// model's server refused, or one that timed out).
     pub failed_at_model: bool,
+    /// The tab it was sent from: the name of its group, or '' for none.
+    /// None if it wasn't sent from a tab.
+    pub tab_group: Option<String>,
+}
+
+impl PendingPage {
+    /// Where the page was found, for the filter's `group:` rules.
+    pub fn found(&self) -> crate::filter::Found<'_> {
+        found(self.tab_group.as_deref())
+    }
+}
+
+/// Where a page was found, from its `tab_group`.
+pub fn found(tab_group: Option<&str>) -> crate::filter::Found<'_> {
+    use crate::filter::Found;
+    match tab_group {
+        None => Found::Elsewhere,
+        Some("") => Found::InTab(None),
+        Some(group) => Found::InTab(Some(group)),
+    }
 }
 
 /// What a page sent again needs known: whether it can be tried again.
@@ -304,7 +329,7 @@ impl Db {
         let mut version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version == 0 {
             conn.execute_batch(&format!(
-                "BEGIN; {PAGES_TABLE} {PAGE_TITLE_COLUMN} {SCHEMA} {TREE_COLUMN} {PAGE_TAG_POSITION_COLUMN} {RUNS_TABLE} {REVIEW_TABLES} {REVISION_REVIEW_COLUMN} {REVIEW_TOPICS_COLUMN} {TAGS_PENDING_COLUMN} {FILTER_RULES_TABLE} COMMIT;"
+                "BEGIN; {PAGES_TABLE} {PAGE_TITLE_COLUMN} {SCHEMA} {TREE_COLUMN} {PAGE_TAG_POSITION_COLUMN} {RUNS_TABLE} {REVIEW_TABLES} {REVISION_REVIEW_COLUMN} {REVIEW_TOPICS_COLUMN} {TAGS_PENDING_COLUMN} {FILTER_RULES_TABLE} {TAB_GROUP_COLUMN} COMMIT;"
             ))?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             version = SCHEMA_VERSION;
@@ -376,6 +401,12 @@ impl Db {
             ))?;
             version = 12;
         }
+        if version == 12 {
+            conn.execute_batch(&format!(
+                "BEGIN; {TAB_GROUP_COLUMN} PRAGMA user_version = 13; COMMIT;"
+            ))?;
+            version = 13;
+        }
         if version != SCHEMA_VERSION {
             bail!(
                 "database schema version {version} is newer than this tabkeeper supports ({SCHEMA_VERSION})"
@@ -401,6 +432,16 @@ impl Db {
             params![url, original_url, browser_title, source, now()],
         )?;
         Ok(n == 1)
+    }
+
+    /// Notes the tab a page was sent from (`tab_group`): the name of its
+    /// group, or '' for none.
+    pub fn set_tab_group(&self, url: &str, group: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pages SET tab_group = ?2 WHERE url = ?1",
+            params![url, group],
+        )?;
+        Ok(())
     }
 
     /// Makes one failed or unreachable page pending again. Returns whether it
@@ -521,11 +562,12 @@ impl Db {
 
     /// The URLs of the pages that may still read the copy the browser sent:
     /// those waiting, failed or unreachable, as trying them again reads it.
-    pub fn urls_that_may_read_a_copy(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT url FROM pages WHERE status IN ('pending', 'failed', 'unreachable')")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
+    /// Each with its `tab_group`.
+    pub fn urls_that_may_read_a_copy(&self) -> Result<Vec<(String, Option<String>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, tab_group FROM pages WHERE status IN ('pending', 'failed', 'unreachable')",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -545,11 +587,13 @@ impl Db {
     }
 
     pub fn pending_pages(&self) -> Result<Vec<PendingPage>> {
-        let mut stmt = self.conn.prepare(
+        // Read only (--dry-run), an older archive has no tab groups.
+        let tab_group = if self.version >= 13 { "tab_group" } else { "NULL" };
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT id, url, browser_title, processed_at IS NOT NULL,
-                        error_kind IN ('invalid_reply', 'rejected', 'model_timeout')
-                 FROM pages WHERE status = 'pending' ORDER BY id",
-        )?;
+                        error_kind IN ('invalid_reply', 'rejected', 'model_timeout'), {tab_group}
+                 FROM pages WHERE status = 'pending' ORDER BY id"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok(PendingPage {
                 id: r.get(0)?,
@@ -557,6 +601,7 @@ impl Db {
                 browser_title: r.get(2)?,
                 tried_before: r.get(3)?,
                 failed_at_model: r.get::<_, Option<bool>>(4)?.unwrap_or(false),
+                tab_group: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

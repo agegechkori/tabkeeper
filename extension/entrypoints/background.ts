@@ -1,7 +1,8 @@
 import { browser, type Browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
 import { getFilter, postPages } from '@/utils/api';
-import { allowedBy } from '@/utils/matcher';
+import { groupNames, groupOf } from '@/utils/groups';
+import { allowedBy, type TabPlace } from '@/utils/matcher';
 import {
   checkWatched,
   closeTabs,
@@ -82,13 +83,23 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
     // they leave out isn't read, and nothing of it is sent. Without lists (an
     // older tabkeeper), the server checks what it gets.
     const web = open.filter((tab) => isWebPage(tab.url));
-    const passing = await checkUrls(settings, web.map((tab) => tab.url!));
+    // Group rules ask about each tab's group, by its name.
+    const names = await groupNames();
+    const passing = await checkTabs(
+      settings,
+      web.map((tab) => ({ url: tab.url!, group: groupOf(tab, names) })),
+    );
     const left = new Set(passing ? web.filter((_, i) => !passing[i]) : []);
     const tabs = open.filter((tab) => !left.has(tab));
     const read = await readTabs(tabs, readTab, (done, total) => jobItem.setValue({ state: 'reading', read: done, total }));
+    // Each page goes with its tab's group, as it was when the tabs were listed.
+    read.pages.forEach((page, i) => {
+      const group = groupOf(read.tabs[i]!, names);
+      if (group) page.group = group;
+    });
     // Asked again before anything is sent: a rule may have come while the
     // tabs were read.
-    const again = await checkUrls(settings, read.pages.map((page) => page.url));
+    const again = await checkTabs(settings, read.pages);
     const pages = read.pages.filter((_, i) => !again || again[i]);
     const sent = read.tabs.filter((_, i) => !again || again[i]);
     const { notWeb } = read;
@@ -155,9 +166,9 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
   }
 }
 
-/** Whether the server's lists, as they are now, let each address through; undefined without lists. */
-async function checkUrls(settings: Settings, urls: string[]): Promise<boolean[] | undefined> {
+/** Whether the server's lists, as they are now, let each tab through; undefined without lists. */
+async function checkTabs(settings: Settings, tabs: TabPlace[]): Promise<boolean[] | undefined> {
   const rules = await getFilter(settings);
-  return rules && allowedBy(rules, urls);
+  return rules && allowedBy(rules, tabs);
 }
 

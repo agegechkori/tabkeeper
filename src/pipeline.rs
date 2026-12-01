@@ -158,13 +158,19 @@ pub trait SaveGate {
     /// the gate's lock held, unless the page should wait again instead
     /// (`Some(Ok(false))`, and `save` isn't run). `None` if the lock is held
     /// elsewhere: the save waits (`wait`) and tries again.
-    fn try_save(&self, url: &str, save: &mut dyn FnMut() -> Result<()>) -> Option<Result<bool>>;
+    /// `found` is where the page was found, for the filter's group rules.
+    fn try_save(
+        &self,
+        url: &str,
+        found: crate::filter::Found,
+        save: &mut dyn FnMut() -> Result<()>,
+    ) -> Option<Result<bool>>;
     /// Waits until the gate's lock may be free.
     fn wait(&self);
     /// Whether a page at this address may still be read and archived: false
     /// once a rule added during the run leaves it out. Asked before a page
     /// is fetched, and of the address its fetch ended at.
-    fn wanted(&self, _url: &str) -> bool {
+    fn wanted(&self, _url: &str, _found: crate::filter::Found) -> bool {
         true
     }
 }
@@ -216,7 +222,7 @@ pub async fn process_pending<F: Fetcher, L: Llm>(
         pending.sort_by_key(|page| page.tried_before);
     }
     pending.retain(|page| {
-        let allowed = filter.allows(&page.url);
+        let allowed = filter.allows_found(&page.url, page.found());
         stats.filtered += usize::from(!allowed);
         allowed
     });
@@ -446,7 +452,12 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
 
     /// Saves what came of a page with `save`, through the run's `SaveGate`
     /// if it has one. False: the page waits again, and nothing was saved.
-    fn save(&self, url: &str, db: &mut Db, mut save: impl FnMut(&mut Db) -> Result<()>) -> Result<bool> {
+    fn save(
+        &self,
+        page: &PendingPage,
+        db: &mut Db,
+        mut save: impl FnMut(&mut Db) -> Result<()>,
+    ) -> Result<bool> {
         let Some(gate) = self.saving else {
             save(db)?;
             return Ok(true);
@@ -455,7 +466,7 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
             // The archive's write lock first: waiting for another program's
             // write, the worker doesn't hold the gate's lock.
             db.begin_write()?;
-            let tried = gate.try_save(url, &mut || {
+            let tried = gate.try_save(&page.url, page.found(), &mut || {
                 save(db)?;
                 db.commit()
             });
@@ -482,7 +493,7 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
 
     /// `Err` is only for problems that affect every page.
     async fn try_process(&self, page: &PendingPage) -> Result<Outcome> {
-        let wanted = |url: &str| self.saving.is_none_or(|gate| gate.wanted(url));
+        let wanted = |url: &str| self.saving.is_none_or(|gate| gate.wanted(url, page.found()));
         if !wanted(&page.url) {
             return Ok(Outcome::LeftOut);
         }
@@ -613,7 +624,7 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
         let title = summary.title.trim();
         let language = summary.language.trim().to_ascii_lowercase();
         let mut db = self.db.borrow_mut();
-        let saved = self.save(&page.url, &mut db, |db| {
+        let saved = self.save(page, &mut db, |db| {
             let page_tags = if at_import {
                 resolve_tags(db, &summary, &self.config.tags)?
             } else {
@@ -686,7 +697,7 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
             format!("This page could not be {not_what} ({message}), so there is no summary. {title_note}");
 
         let mut db = self.db.borrow_mut();
-        self.save(&page.url, &mut db, |db| {
+        self.save(page, &mut db, |db| {
             let tag = match db.find_tag(tag_name)? {
                 Some((id, _)) => id,
                 None => db.create_tag(tag_name, Some(tag_description))?,
