@@ -8,6 +8,8 @@ export interface SentPage {
   html?: string;
   /** The name of its tab's group, for the lists' group rules. Left out for a tab in no group. */
   group?: string;
+  /** Its tab is in a group whose name couldn't be read: the server leaves it out while there are group rules. */
+  group_unknown?: boolean;
 }
 
 /** What became of the pages of a request (the server's `Received`). */

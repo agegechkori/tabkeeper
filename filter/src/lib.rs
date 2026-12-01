@@ -103,12 +103,17 @@ fn same_group(group: &str, name: &str) -> bool {
 /// Where a page was found, which `group:` rules ask about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Found<'a> {
-    /// Not in a browser tab (an import), or not known: group rules are left
-    /// out, so an allow list of group rules alone lets it through.
+    /// Not in a browser tab (an import): group rules are left out, so an
+    /// allow list of group rules alone lets it through.
     Elsewhere,
     /// In a browser tab, in the tab group of this name or in none (`None`,
     /// as for a group without a name).
     InTab(Option<&'a str>),
+    /// In a browser tab whose group isn't known: one the browser couldn't
+    /// name, or sent before the archive kept groups. While there are group
+    /// rules it's left out, as which way they'd go isn't known: a block rule
+    /// mustn't let it through for want of its group's name.
+    InUnknownGroup,
 }
 
 /// A domain rule's domain as hosts are written: lower case, `xn--` for
@@ -220,6 +225,15 @@ impl Filter {
         Rule::parse(rule).map(|(_, kept)| kept)
     }
 
+    /// Whether two rules, as they're kept (`canonical`), match the same:
+    /// the same rule, or group rules whose names differ only in case.
+    pub fn same_rule(a: &str, b: &str) -> bool {
+        match (a.strip_prefix("group:"), b.strip_prefix("group:")) {
+            (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+            _ => a == b,
+        }
+    }
+
     /// This filter's own rules, without any added before, and these added
     /// ones. One that no longer parses is left out with a warning.
     pub fn with_added(&self, added: &[(String, List)]) -> Self {
@@ -258,8 +272,12 @@ impl Filter {
     }
 
     /// Whether the rules let a page at this address through, found there.
-    /// Found elsewhere than in a tab, group rules are left out.
+    /// Found elsewhere than in a tab, group rules are left out; in a tab
+    /// whose group isn't known, any group rule leaves it out.
     pub fn allows_found(&self, url: &str, found: Found) -> bool {
+        if found == Found::InUnknownGroup && self.allow.iter().chain(&self.deny).any(Rule::is_group) {
+            return false;
+        }
         let host = Url::parse(url)
             .ok()
             .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))

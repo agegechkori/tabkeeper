@@ -149,11 +149,18 @@ struct SentPage {
     /// a tab in no group, or in one without a name.
     #[serde(default)]
     group: Option<String>,
+    /// Its tab is in a group whose name the browser couldn't read.
+    #[serde(default)]
+    group_unknown: bool,
 }
 
 impl SentPage {
-    /// Its tab's group, as `tab_group` keeps it: '' for none.
+    /// Its tab's group, as `tab_group` keeps it: '' for none, or
+    /// `UNKNOWN_GROUP`.
     fn tab_group(&self) -> &str {
+        if self.group_unknown {
+            return db::UNKNOWN_GROUP;
+        }
         self.group.as_deref().map_or("", str::trim)
     }
 }
@@ -538,6 +545,20 @@ async fn change_filter(shared: Arc<Shared>, request: RuleRequest, add: bool) -> 
         // Under the HTTP side's lock, so changes don't cross.
         let db = lock(&changing.db);
         let list = request.list;
+        // A group's name in other case would be a second rule for the same
+        // tabs, and removing one would leave the other. The lists change
+        // only under this lock, so the filter has every rule.
+        let twin = current_filter(&changing)
+            .entries()
+            .iter()
+            .find(|e| add && e.list == list && e.rule != rule && Filter::same_rule(&e.rule, &rule))
+            .map(|e| e.rule.clone());
+        if let Some(twin) = twin {
+            let name = if list == List::Deny { "block" } else { "allow" };
+            return Ok(Some(format!(
+                "{twin} is already on the {name} list, and covers the same tabs as {rule}"
+            )));
+        }
         // One transaction: the rule and what it leaves out go in together.
         let forgotten = db.in_transaction(|| {
             if !add {
@@ -555,7 +576,14 @@ async fn change_filter(shared: Arc<Shared>, request: RuleRequest, add: bool) -> 
             let blocks = Filter::default().with_added(&[(rule.clone(), List::Deny)]);
             let mut forgotten = Vec::new();
             for (url, group) in db.urls_that_may_read_a_copy()? {
-                if !blocks.allows_found(&url, db::found(group.as_deref())) {
+                // A page whose group isn't known waits instead: the rule may
+                // not cover it, and while there are group rules no run reads
+                // it.
+                let found = match db::found(group.as_deref()) {
+                    Found::InUnknownGroup => Found::InTab(None),
+                    found => found,
+                };
+                if !blocks.allows_found(&url, found) {
                     db.forget_pending_page(&url)?;
                     forgotten.push(url);
                 }
@@ -571,11 +599,12 @@ async fn change_filter(shared: Arc<Shared>, request: RuleRequest, add: bool) -> 
         *changing.filter.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(filter);
         // Pages the old lists held back may go through now.
         changing.arrived.notify_one();
-        anyhow::Ok(())
+        anyhow::Ok(None)
     })
     .await;
     match changed {
-        Ok(Ok(())) => filter_rules(State(shared)).await,
+        Ok(Ok(None)) => filter_rules(State(shared)).await,
+        Ok(Ok(Some(refused))) => (StatusCode::BAD_REQUEST, refused).into_response(),
         Ok(Err(err)) => internal(&err),
         Err(err) => internal(&err.into()),
     }
@@ -598,6 +627,8 @@ struct Waiting {
     url: String,
     /// Its tab's group (`SentPage::tab_group`).
     group: String,
+    /// The archive has another for it, or none: an import, or a new page.
+    regroup: bool,
     waits: Waits,
     /// The browser's copy was kept.
     copy: bool,
@@ -627,7 +658,7 @@ fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
         && (tags_later.is_some()
             || waiting
                 .iter()
-                .any(|w| w.copy || matches!(w.waits, Waits::Added { .. } | Waits::Retried)));
+                .any(|w| w.copy || w.regroup || matches!(w.waits, Waits::Added { .. } | Waits::Retried)));
     if !writes {
         return Ok(received);
     }
@@ -635,17 +666,14 @@ fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
         for Waiting {
             url,
             group,
+            regroup,
             waits,
             copy,
         } in &waiting
         {
-            // As long as it waits, rules on tab groups ask about the tab of
-            // the send that made it wait. A page already waiting, sent again
-            // without a copy, keeps its own.
             match waits {
                 Waits::Added { original, title } => {
                     db.add_page(url, original, title.as_deref(), "browser")?;
-                    db.set_tab_group(url, group)?;
                 }
                 // A page that failed is tried again (from the browser's copy,
                 // the one kept, or fetched); so is one sent with a copy that
@@ -653,13 +681,16 @@ fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
                 // failed and unreachable pages.
                 Waits::Retried => {
                     db.retry_page(url)?;
-                    db.set_tab_group(url, group)?;
                 }
                 Waits::Already if *copy => {
                     db.retry_page(url)?;
-                    db.set_tab_group(url, group)?;
                 }
                 Waits::Already => {}
+            }
+            // As long as it waits, rules on tab groups ask about the tab it
+            // was last sent from.
+            if *regroup {
+                db.set_tab_group(url, group)?;
             }
             // Left out, a page already waiting keeps its choice.
             if let Some(later) = tags_later {
@@ -816,9 +847,13 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
             same_as: None,
             reason: None,
         }));
+        let regroup = known
+            .as_ref()
+            .is_none_or(|k| k.tab_group.as_deref() != Some(&group));
         waiting.push(Waiting {
             url,
             group,
+            regroup,
             waits,
             copy: copy_kept,
         });
@@ -1354,6 +1389,7 @@ mod tests {
             title: Some(format!("Tab {url}")),
             html: html.map(Into::into),
             group: None,
+            group_unknown: false,
         }
     }
 
@@ -2480,6 +2516,89 @@ mod tests {
             "imported: tried, as the other allow rule covers it"
         );
         assert_eq!(stats.done, 1);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_page_takes_the_group_of_the_tab_it_was_last_sent_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(shared(dir.path(), 7343));
+        let group = |shared: &Shared| lock(&shared.db).pending_pages().unwrap()[0].tab_group.clone();
+        lock(&shared.db)
+            .add_page("https://a.example/", "https://a.example/", None, "import")
+            .unwrap();
+        assert_eq!(group(&shared), None);
+        // Sent from a tab while it waits, without a copy: no longer an import.
+        let tab = SentPage {
+            html: None,
+            ..in_group("https://a.example/", "Reading")
+        };
+        assert_eq!(send(&shared, vec![tab]).waiting, 1);
+        assert_eq!(group(&shared).as_deref(), Some("Reading"));
+        send(&shared, vec![page("https://a.example/", None)]);
+        assert_eq!(group(&shared).as_deref(), Some(""), "then from a tab in no group");
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_group_isnt_known_waits_while_there_are_group_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(shared(dir.path(), 7343));
+        let status = |url: &str| lock(&shared.db).page_status(url).unwrap();
+        let unknown = SentPage {
+            group_unknown: true,
+            ..page("https://a.example/", Some("<p>A</p>"))
+        };
+        assert_eq!(send(&shared, vec![unknown]).added, 1, "no group rules yet");
+        add_filter_rule(State(Arc::clone(&shared)), rule("group:Bank", List::Deny)).await;
+        assert_eq!(
+            (status("https://a.example/").as_deref(), captures(&shared)),
+            (Some("pending"), 1),
+            "the rule may not cover it: it waits, with its copy"
+        );
+        let stats = run_with(&shared, dir.path(), &Offline::default()).await;
+        assert_eq!((stats.done, stats.filtered), (0, 1), "but isn't read");
+        let unknown = SentPage {
+            group_unknown: true,
+            ..page("https://b.example/", Some("<p>B</p>"))
+        };
+        assert_eq!(
+            send(&shared, vec![unknown]).filtered,
+            1,
+            "nor taken while the rule is there"
+        );
+        remove_filter_rule(State(Arc::clone(&shared)), rule("group:Bank", List::Deny)).await;
+        run_with(&shared, dir.path(), &Offline::default()).await;
+        assert_eq!(status("https://a.example/").as_deref(), Some("done"));
+    }
+
+    #[tokio::test]
+    async fn a_group_rule_in_other_case_is_refused_as_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(shared(dir.path(), 7343));
+        let add = |r: &str, list| add_filter_rule(State(Arc::clone(&shared)), rule(r, list));
+        assert_eq!(
+            rules_after(add("group:Bank", List::Deny).await).await.0,
+            StatusCode::OK
+        );
+        let refused = add("group: BANK", List::Deny).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "group:Bank is already on the block list, and covers the same tabs as group:BANK"
+        );
+        assert_eq!(
+            rules_after(add("group:Bank", List::Deny).await).await.0,
+            StatusCode::OK,
+            "the same again is fine"
+        );
+        assert_eq!(
+            rules_after(add("group:bank", List::Allow).await).await.0,
+            StatusCode::OK,
+            "on the other list"
+        );
+        assert_eq!(lock(&shared.db).added_filter_rules().unwrap().len(), 2);
     }
 
     #[tokio::test]

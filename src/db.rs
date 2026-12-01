@@ -8,7 +8,7 @@ use crate::tags::TagRow;
 mod review;
 pub use review::{AnalyzedPage, PageTags, SplitPart, TagChange, TagInfo};
 
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 14;
 
 /// Added in version 6: the tag review.
 const REVIEW_TABLES: &str = "
@@ -71,8 +71,20 @@ CREATE TABLE filter_rules (
 
 /// Added in version 13: where the browser sent the page from, for `group:`
 /// filter rules: the name of its tab's group, or '' for a tab in no group.
-/// NULL for a page not sent from a tab (an import).
+/// NULL for a page not sent from a tab (an import). `UNKNOWN_GROUP` for one
+/// whose group isn't known.
 const TAB_GROUP_COLUMN: &str = "ALTER TABLE pages ADD COLUMN tab_group TEXT;";
+
+/// `tab_group` for a page sent from a tab whose group isn't known: the
+/// browser couldn't name it, or the page came before the archive kept groups
+/// (version 14 marks those). No group's name, as names are trimmed.
+pub const UNKNOWN_GROUP: &str = "\u{1}unknown";
+
+/// Version 14: pages sent from the browser before version 13 kept no group,
+/// so group rules would take them for imports. Those still to be read are
+/// marked as in a group that isn't known.
+const UNKNOWN_GROUPS_BEFORE: &str = "UPDATE pages SET tab_group = char(1) || 'unknown'
+    WHERE source = 'browser' AND tab_group IS NULL AND status != 'done';";
 
 /// Added in version 5: the page's own title, as in the browser tab or its
 /// HTML <title>, shown next to the model's title.
@@ -186,8 +198,8 @@ pub struct PendingPage {
     /// It failed at the model last time (an invalid reply, a request the
     /// model's server refused, or one that timed out).
     pub failed_at_model: bool,
-    /// The tab it was sent from: the name of its group, or '' for none.
-    /// None if it wasn't sent from a tab.
+    /// The tab it was sent from: the name of its group, '' for none, or
+    /// `UNKNOWN_GROUP`. None if it wasn't sent from a tab.
     pub tab_group: Option<String>,
 }
 
@@ -204,6 +216,7 @@ pub fn found(tab_group: Option<&str>) -> crate::filter::Found<'_> {
     match tab_group {
         None => Found::Elsewhere,
         Some("") => Found::InTab(None),
+        Some(UNKNOWN_GROUP) => Found::InUnknownGroup,
         Some(group) => Found::InTab(Some(group)),
     }
 }
@@ -218,6 +231,8 @@ pub struct PageRetry {
     pub tried_before: bool,
     /// When it was last saved (RFC 3339), if it was.
     pub processed_at: Option<String>,
+    /// The tab it was last sent from (`PendingPage::tab_group`).
+    pub tab_group: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -406,6 +421,12 @@ impl Db {
                 "BEGIN; {TAB_GROUP_COLUMN} PRAGMA user_version = 13; COMMIT;"
             ))?;
             version = 13;
+        }
+        if version == 13 {
+            conn.execute_batch(&format!(
+                "BEGIN; {UNKNOWN_GROUPS_BEFORE} PRAGMA user_version = 14; COMMIT;"
+            ))?;
+            version = 14;
         }
         if version != SCHEMA_VERSION {
             bail!(
@@ -925,7 +946,8 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT status, error_kind, error, processed_at IS NOT NULL, processed_at FROM pages WHERE url = ?1",
+                "SELECT status, error_kind, error, processed_at IS NOT NULL, processed_at, tab_group
+                 FROM pages WHERE url = ?1",
                 [url],
                 |r| {
                     Ok(PageRetry {
@@ -934,6 +956,7 @@ impl Db {
                         error: r.get(2)?,
                         tried_before: r.get(3)?,
                         processed_at: r.get(4)?,
+                        tab_group: r.get(5)?,
                     })
                 },
             )
@@ -959,12 +982,17 @@ impl Db {
     }
 
     /// URLs of pages with any of these statuses.
-    pub fn urls_with_status(&self, statuses: &[&str]) -> Result<Vec<String>> {
+    /// Each with its `tab_group` (`PendingPage::tab_group`), none in an
+    /// archive older than tab groups (read only, for --dry-run).
+    pub fn urls_with_status(&self, statuses: &[&str]) -> Result<Vec<(String, Option<String>)>> {
         let placeholders = vec!["?"; statuses.len()].join(", ");
-        let mut stmt = self
-            .conn
-            .prepare(&format!("SELECT url FROM pages WHERE status IN ({placeholders})"))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(statuses), |r| r.get(0))?;
+        let tab_group = if self.version >= 13 { "tab_group" } else { "NULL" };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT url, {tab_group} FROM pages WHERE status IN ({placeholders})"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(statuses), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1294,6 +1322,40 @@ mod tests {
         );";
 
     #[test]
+    fn marks_pages_sent_from_the_browser_before_groups_were_kept() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        {
+            let db = Db::open(file.path()).unwrap();
+            for (url, source) in [
+                ("https://a.com/", "browser"),
+                ("https://b.com/", "import"),
+                ("https://c.com/", "browser"),
+            ] {
+                db.add_page(url, url, None, source).unwrap();
+            }
+            db.set_tab_group("https://c.com/", "Work").unwrap();
+            db.conn
+                .execute_batch("UPDATE pages SET tab_group = NULL WHERE url != 'https://c.com/'; PRAGMA user_version = 13;")
+                .unwrap();
+        }
+        let db = Db::open(file.path()).unwrap();
+        let groups: Vec<_> = db
+            .pending_pages()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.tab_group)
+            .collect();
+        assert_eq!(
+            groups,
+            [Some(UNKNOWN_GROUP.to_string()), None, Some("Work".to_string())]
+        );
+        assert_eq!(
+            db.pending_pages().unwrap()[0].found(),
+            crate::filter::Found::InUnknownGroup
+        );
+    }
+
+    #[test]
     fn migrates_version_seven_keeping_the_order_of_page_tags() {
         let file = tempfile::NamedTempFile::new().unwrap();
         {
@@ -1415,7 +1477,10 @@ mod tests {
             db.page_status("https://a.com/").unwrap().as_deref(),
             Some("pending")
         );
-        assert_eq!(db.urls_with_status(&["pending"]).unwrap(), ["https://a.com/"]);
+        assert_eq!(
+            db.urls_with_status(&["pending"]).unwrap(),
+            [("https://a.com/".to_string(), None)]
+        );
         assert_eq!(
             db.latest_run_report().unwrap(),
             None,

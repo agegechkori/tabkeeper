@@ -1,7 +1,7 @@
 import { browser, type Browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
 import { getFilter, postPages } from '@/utils/api';
-import { groupNames, groupOf } from '@/utils/groups';
+import { placesNow, withPlace } from '@/utils/groups';
 import { allowedBy, type TabPlace } from '@/utils/matcher';
 import {
   checkWatched,
@@ -84,26 +84,29 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
     // older tabkeeper), the server checks what it gets.
     const web = open.filter((tab) => isWebPage(tab.url));
     // Group rules ask about each tab's group, by its name.
-    const names = await groupNames();
-    const passing = await checkTabs(
-      settings,
-      web.map((tab) => ({ url: tab.url!, group: groupOf(tab, names) })),
+    const placed = await placesNow(
+      web,
+      web.map((tab) => tab.url!),
     );
+    const passing = await checkTabs(settings, placed);
     const left = new Set(passing ? web.filter((_, i) => !passing[i]) : []);
+    // Left out as their groups have no name the browser shares.
+    let unnamed = passing ? placed.filter((place, i) => !passing[i] && place.groupUnknown).length : 0;
     const tabs = open.filter((tab) => !left.has(tab));
     const read = await readTabs(tabs, readTab, (done, total) => jobItem.setValue({ state: 'reading', read: done, total }));
-    // Each page goes with its tab's group, as it was when the tabs were listed.
-    read.pages.forEach((page, i) => {
-      const group = groupOf(read.tabs[i]!, names);
-      if (group) page.group = group;
-    });
     // Asked again before anything is sent: a rule may have come while the
-    // tabs were read.
-    const again = await checkTabs(settings, read.pages);
-    const pages = read.pages.filter((_, i) => !again || again[i]);
+    // tabs were read, or a tab moved to another group. Each page goes with
+    // its tab's group as it is now.
+    const places = await placesNow(
+      read.tabs,
+      read.pages.map((page) => page.url),
+    );
+    const again = await checkTabs(settings, places);
+    const pages = read.pages.map((page, i) => withPlace(page, places[i]!)).filter((_, i) => !again || again[i]);
     const sent = read.tabs.filter((_, i) => !again || again[i]);
     const { notWeb } = read;
-    const blocked = left.size + read.pages.length - pages.length;
+    if (again) unnamed += places.filter((place, i) => !again[i] && place.groupUnknown).length;
+    const blocked = left.size + read.pages.length - pages.length - unnamed;
     const received = await sendPages(
       pages,
       (batch) => postPages(settings, batch, tagsLater),
@@ -154,7 +157,7 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
     }
     await jobItem.setValue({
       state: 'done',
-      message: describeBlocked(describe(received, notWeb, pages.length), blocked, pages.length) + closing,
+      message: describeBlocked(describe(received, notWeb, pages.length), blocked, pages.length, unnamed) + closing,
       at: Date.now(),
     });
   } catch (err) {
