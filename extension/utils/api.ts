@@ -39,6 +39,8 @@ export interface PageOutcome {
   kept: boolean;
   /** For a duplicate: the position, in the request, of the tab its page was taken from. */
   same_as?: number;
+  /** For failed_before: why it failed: not_found, blocked (a login wall or bot protection) or unsupported_type. */
+  reason?: string;
 }
 
 /** Where a page is (`POST /api/pages/status`). */

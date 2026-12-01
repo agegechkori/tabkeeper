@@ -211,7 +211,7 @@ pub enum StructuredOutput {
     None,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmConfig {
     pub provider: Provider,
@@ -273,8 +273,9 @@ impl LlmConfig {
         self.is_ollama() && !self.extra_body_set.as_ref().is_some_and(says)
     }
 
-    /// Whether requests go to Ollama: a server at Ollama's port, here or on
-    /// another computer, as the report also takes it.
+    /// Whether requests go to Ollama, as far as tabkeeper can tell: a server
+    /// at Ollama's port, here or on another computer. An Ollama at another
+    /// port needs `reasoning_effort = "none"` set in the config.
     fn is_ollama(&self) -> bool {
         url::Url::parse(&self.base_url).is_ok_and(|url| url.port() == Some(11434))
     }

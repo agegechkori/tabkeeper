@@ -144,12 +144,14 @@ pub struct OpenAiCompatible {
     /// When the next request may start, if requests per minute are limited.
     next_slot: tokio::sync::Mutex<tokio::time::Instant>,
     usage: UsageCounter,
-    /// The server refused the thinking switch tabkeeper adds by itself
-    /// (`LlmConfig::thinking_off_by_default`): requests go without it.
-    thinking_switch_refused: std::sync::atomic::AtomicBool,
 }
 
 impl OpenAiCompatible {
+    /// The settings it was made with.
+    pub fn config(&self) -> &LlmConfig {
+        &self.config
+    }
+
     pub fn new(config: &LlmConfig) -> Result<Self> {
         let api_key = match &config.api_key_env {
             Some(var) => Some(
@@ -170,7 +172,6 @@ impl OpenAiCompatible {
             api_key,
             next_slot: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             usage: UsageCounter::default(),
-            thinking_switch_refused: Default::default(),
         })
     }
 
@@ -201,17 +202,31 @@ impl OpenAiCompatible {
         .await
     }
 
-    async fn send(&self, mut body: Value) -> Result<String> {
-        use std::sync::atomic::Ordering::Relaxed;
+    async fn send(&self, body: Value) -> Result<String> {
+        // The refusal of the switch the request carried, while it's sent
+        // again without it: taken as the server's only if that resend works.
+        let mut dropped_switch = None;
+        let sent = self.send_noting_refusal(body, &mut dropped_switch).await;
+        sent.map_err(|err| match dropped_switch {
+            Some(refusal) => err.context(format!(
+                "the server first refused reasoning_effort = \"none\" ({refusal}), and the request without it \
+                 failed too, after one more request"
+            )),
+            None => err,
+        })
+    }
+
+    async fn send_noting_refusal(
+        &self,
+        mut body: Value,
+        dropped_switch: &mut Option<String>,
+    ) -> Result<String> {
         let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
         let added_switch = self.config.thinking_off_by_default();
-        if added_switch && self.thinking_switch_refused.load(Relaxed) {
+        if added_switch && thinking_switch_refused(&self.config) {
             body.as_object_mut()
                 .map(|b| b.remove(crate::config::THINKING_OFF.0));
         }
-        // The refusal of the switch this request carried, while it's sent
-        // again without it: taken as the server's only if that resend works.
-        let mut dropped_switch: Option<String> = None;
         let mut attempt = 0;
         let mut timed_out;
         let (text, elapsed) = loop {
@@ -243,12 +258,14 @@ impl OpenAiCompatible {
                         Ok(text) => {
                             if status.is_success() {
                                 if let Some(refusal) = dropped_switch.take()
-                                    && !self.thinking_switch_refused.swap(true, Relaxed)
+                                    && note_thinking_switch_refused(&self.config)
                                 {
                                     eprintln!(
-                                        "warning: {url} refused reasoning_effort = \"none\" ({refusal}); requests go \
-                                         without it, so a model that thinks will think. Set reasoning_effort in \
-                                         [llm.extra_body] (or [reconcile.extra_body] for the review) to choose."
+                                        "warning: {url} refused reasoning_effort = \"none\" ({refusal}); requests to \
+                                         {} go without it, so it thinks if it's a model that does. To choose, set \
+                                         reasoning_effort in [llm.extra_body] (or [reconcile.extra_body] for the \
+                                         review) to a value this server takes.",
+                                        self.config.model
                                     );
                                 }
                                 break (text, started.elapsed());
@@ -260,7 +277,7 @@ impl OpenAiCompatible {
                                 && dropped_switch.is_none()
                                 && refuses_thinking_switch(status.as_u16(), &text, &body)
                             {
-                                dropped_switch = Some(snippet(&text));
+                                *dropped_switch = Some(snippet(&text));
                                 body.as_object_mut()
                                     .map(|b| b.remove(crate::config::THINKING_OFF.0));
                                 self.usage.update(|u| u.retries += 1);
@@ -534,6 +551,37 @@ pub fn summary_schema() -> Value {
             "title": {"type": "string"}
         }
     })
+}
+
+/// Servers and models that refused the thinking switch tabkeeper adds by
+/// itself (`LlmConfig::thinking_off_by_default`), as "base_url model": their
+/// requests go without it, for the rest of the process, whichever client
+/// (import, tagging, review) learnt it.
+static REFUSED_THINKING_SWITCH: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn refused_key(config: &LlmConfig) -> String {
+    format!("{} {}", config.base_url.trim_end_matches('/'), config.model)
+}
+
+/// Whether this server and model refused the thinking switch tabkeeper adds.
+pub fn thinking_switch_refused(config: &LlmConfig) -> bool {
+    let refused = REFUSED_THINKING_SWITCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    refused.contains(&refused_key(config))
+}
+
+/// Notes that this server and model refused it; true if that's news.
+fn note_thinking_switch_refused(config: &LlmConfig) -> bool {
+    let mut refused = REFUSED_THINKING_SWITCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = refused_key(config);
+    let news = !refused.contains(&key);
+    if news {
+        refused.push(key);
+    }
+    news
 }
 
 /// Whether a server's answer refuses the thinking switch the request carries:
@@ -1056,6 +1104,23 @@ mod tests {
         assert!(
             !refuses_thinking_switch(400, refusal, &serde_json::json!({})),
             "not sent"
+        );
+    }
+
+    #[test]
+    fn a_refused_switch_is_remembered_for_that_server_and_model_only() {
+        let config = |model: &str| LlmConfig {
+            base_url: "http://refusing.example:11434/v1/".into(),
+            model: model.into(),
+            ..LlmConfig::default()
+        };
+        assert!(!thinking_switch_refused(&config("a")));
+        assert!(note_thinking_switch_refused(&config("a")), "news the first time");
+        assert!(!note_thinking_switch_refused(&config("a")), "warned once");
+        assert!(thinking_switch_refused(&config("a")));
+        assert!(
+            !thinking_switch_refused(&config("b")),
+            "another model may take it"
         );
     }
 }

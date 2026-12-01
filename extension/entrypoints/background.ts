@@ -135,6 +135,7 @@ async function send(tabIds: number[], tagsLater: boolean, close: CloseWhen): Pro
           refused: stays,
           archived: plan.archived,
           fetched: plan.fetched,
+          retried: plan.retried,
           views: plan.views,
         },
         received.pages !== undefined,
