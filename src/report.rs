@@ -351,6 +351,12 @@ pub async fn build(db: &Db, ctx: &RunContext<'_>) -> Result<Report> {
             .llm
             .extra_body()
             .iter()
+            // Not the thinking switch the server refused: it wasn't sent.
+            .filter(|(k, _)| {
+                !(k.as_str() == crate::config::THINKING_OFF.0
+                    && config.llm.thinking_off_by_default()
+                    && crate::llm::thinking_switch_refused(&config.llm))
+            })
             .map(|(k, v)| format!("{k}={}", v.as_str().map_or(v.to_string(), str::to_string)))
             .collect(),
         usage: ctx.summaries.clone(),
