@@ -40,8 +40,9 @@ price_output_per_mtok = 0.0
 # Extra fields added to every request, for server-specific options.
 # Thinking models (qwen3, deepseek-r1, gpt-oss, ...) spend minutes per page
 # reasoning before they answer. This turns that off, which makes them roughly
-# 50 times faster; on a local Ollama (port 11434) tabkeeper sends it unless
-# this table is set, and an empty one (extra_body = {}) lets a model think:
+# 50 times faster. On Ollama (port 11434) tabkeeper adds it unless this table
+# sets reasoning_effort, reasoning or think; an empty table (extra_body = {})
+# lets a model think:
 # [llm.extra_body]
 # reasoning_effort = "none"
 
@@ -112,7 +113,7 @@ at_end_of_run = true
 # tokens with the prices in [llm].
 # model = "qwen3:8b"
 # [reconcile.extra_body] replaces [llm.extra_body] for the review; an empty
-# table lets a thinking model think. Thinking counts toward the reply limit,
+# table (or reasoning_effort = "medium", say) lets a thinking model think. Thinking counts toward the reply limit,
 # which defaults to the [llm] one:
 # max_output_tokens = 8000
 # The review's temperature, instead of the [llm] one. At 0 a review of the

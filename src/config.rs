@@ -238,29 +238,41 @@ pub struct LlmConfig {
     pub price_output_per_mtok: f64,
 }
 
+/// The field and value that turn a model's thinking off on Ollama.
+pub const THINKING_OFF: (&str, &str) = ("reasoning_effort", "none");
+
 impl LlmConfig {
-    /// The fields merged into every request: the config's, or, if it sets
-    /// none, on a local Ollama, thinking off (`reasoning_effort = "none"`).
+    /// The fields merged into every request: the config's, and, on Ollama,
+    /// thinking off (`reasoning_effort = "none"`, `THINKING_OFF`) unless they
+    /// say how the model thinks (`reasoning_effort`, `reasoning` or `think`).
     /// Thinking models such as qwen3 then answer many times faster and within
     /// `max_output_tokens`; models that don't think ignore it. Elsewhere
-    /// nothing, as some APIs reject the field. `extra_body = {}` lets a model
-    /// think.
+    /// nothing, as some APIs reject the field. An empty table
+    /// (`extra_body = {}`) lets a model think, as does setting one of those.
     pub fn extra_body(&self) -> serde_json::Map<String, serde_json::Value> {
-        if let Some(extra_body) = &self.extra_body_set {
-            return extra_body.clone();
-        }
-        let mut body = serde_json::Map::new();
-        if self.is_local_ollama() {
-            body.insert("reasoning_effort".into(), "none".into());
+        let mut body = self.extra_body_set.clone().unwrap_or_default();
+        if self.thinking_off_by_default() {
+            body.insert(THINKING_OFF.0.into(), THINKING_OFF.1.into());
         }
         body
     }
 
-    /// Whether requests go to Ollama on this computer, at its usual port.
-    fn is_local_ollama(&self) -> bool {
-        url::Url::parse(&self.base_url).is_ok_and(|url| {
-            matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) && url.port() == Some(11434)
-        })
+    /// Whether tabkeeper turns thinking off itself (`extra_body`), rather than
+    /// the config saying how the model thinks.
+    pub fn thinking_off_by_default(&self) -> bool {
+        let says = |body: &serde_json::Map<String, serde_json::Value>| {
+            body.is_empty()
+                || ["reasoning_effort", "reasoning", "think"]
+                    .iter()
+                    .any(|k| body.contains_key(*k))
+        };
+        self.is_ollama() && !self.extra_body_set.as_ref().is_some_and(says)
+    }
+
+    /// Whether requests go to Ollama: a server at Ollama's port, here or on
+    /// another computer, as the report also takes it.
+    fn is_ollama(&self) -> bool {
+        url::Url::parse(&self.base_url).is_ok_and(|url| url.port() == Some(11434))
     }
 
     pub fn prices(&self) -> crate::usage::Prices {

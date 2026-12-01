@@ -21,7 +21,7 @@ cargo build --release
 ./target/release/tabkeeper import urls.txt --model qwen3:4b
 ```
 
-With a thinking model such as `qwen3`, tabkeeper turns thinking off on a local Ollama (port 11434) unless the config sets `[llm.extra_body]`; otherwise each page could take minutes instead of seconds, and replies would run past the cap below. For another server that understands it, set it yourself in the config file (see `tabkeeper config`):
+With a thinking model such as `qwen3`, tabkeeper turns thinking off on Ollama (a server at port 11434, on this computer or another) unless `[llm.extra_body]` in the config says how the model thinks (`reasoning_effort`, `reasoning` or `think`), or is an empty table (`extra_body = {}`), which lets it think. Otherwise each page could take minutes instead of seconds, and replies would run past the cap below. An Ollama too old for the switch refuses it, and tabkeeper then goes on without it and says so. For another server that understands it, set it yourself in the config file (see `tabkeeper config`):
 
 ```toml
 [llm.extra_body]

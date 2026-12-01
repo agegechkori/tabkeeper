@@ -144,6 +144,9 @@ pub struct OpenAiCompatible {
     /// When the next request may start, if requests per minute are limited.
     next_slot: tokio::sync::Mutex<tokio::time::Instant>,
     usage: UsageCounter,
+    /// The server refused the thinking switch tabkeeper adds by itself
+    /// (`LlmConfig::thinking_off_by_default`): requests go without it.
+    thinking_switch_refused: std::sync::atomic::AtomicBool,
 }
 
 impl OpenAiCompatible {
@@ -167,6 +170,7 @@ impl OpenAiCompatible {
             api_key,
             next_slot: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             usage: UsageCounter::default(),
+            thinking_switch_refused: Default::default(),
         })
     }
 
@@ -197,8 +201,14 @@ impl OpenAiCompatible {
         .await
     }
 
-    async fn send(&self, body: Value) -> Result<String> {
+    async fn send(&self, mut body: Value) -> Result<String> {
+        use std::sync::atomic::Ordering::Relaxed;
         let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
+        let added_switch = self.config.thinking_off_by_default();
+        if added_switch && self.thinking_switch_refused.load(Relaxed) {
+            body.as_object_mut()
+                .map(|b| b.remove(crate::config::THINKING_OFF.0));
+        }
         let mut attempt = 0;
         let mut timed_out;
         let (text, elapsed) = loop {
@@ -230,6 +240,20 @@ impl OpenAiCompatible {
                         Ok(text) => {
                             if status.is_success() {
                                 break (text, started.elapsed());
+                            }
+                            // An older Ollama, or another server at its port, may
+                            // refuse the switch tabkeeper added: it goes, once.
+                            if added_switch && refuses_thinking_switch(status.as_u16(), &text, &body) {
+                                if !self.thinking_switch_refused.swap(true, Relaxed) {
+                                    eprintln!(
+                                        "warning: {url} refused reasoning_effort = \"none\" ({}); requests go without it, \
+                                         so a model that thinks will think. Set [llm.extra_body] in the config to choose.",
+                                        snippet(&text)
+                                    );
+                                }
+                                body.as_object_mut()
+                                    .map(|b| b.remove(crate::config::THINKING_OFF.0));
+                                continue;
                             }
                             let message = format!("LLM server returned HTTP {status}: {}", snippet(&text));
                             // Bad request / too large / unprocessable usually means this page's
@@ -499,6 +523,14 @@ pub fn summary_schema() -> Value {
             "title": {"type": "string"}
         }
     })
+}
+
+/// Whether a server's answer refuses the thinking switch the request carries.
+fn refuses_thinking_switch(status: u16, answer: &str, body: &Value) -> bool {
+    let answer = answer.to_ascii_lowercase();
+    status == 400
+        && body.get(crate::config::THINKING_OFF.0).is_some()
+        && (answer.contains("reasoning") || answer.contains("think"))
 }
 
 #[cfg(test)]
@@ -929,6 +961,66 @@ mod tests {
         assert!(
             request_body(&config.llm, &[]).get("reasoning_effort").is_none(),
             "an empty table lets the model think"
+        );
+    }
+
+    #[test]
+    fn thinking_stays_off_on_ollama_unless_the_config_says_how_the_model_thinks() {
+        let effort = |toml: &str| {
+            let config = crate::config::Config::parse(toml).unwrap();
+            request_body(&config.llm, &[]).get("reasoning_effort").cloned()
+        };
+        let none = Some(Value::from("none"));
+        assert_eq!(effort(""), none);
+        assert_eq!(
+            effort("[llm]\nbase_url = \"http://192.168.1.20:11434/v1\""),
+            none,
+            "Ollama elsewhere"
+        );
+        assert_eq!(
+            effort("[llm.extra_body]\nseed = 42"),
+            none,
+            "other fields keep it"
+        );
+        assert_eq!(
+            effort("[llm.extra_body]\nreasoning_effort = \"high\""),
+            Some(Value::from("high"))
+        );
+        assert_eq!(effort("[llm.extra_body]\nthink = true"), None);
+        assert_eq!(
+            effort("[llm]\nextra_body = {}"),
+            None,
+            "an empty table lets it think"
+        );
+        assert_eq!(
+            effort("[llm]\nbase_url = \"http://localhost:8000/v1\""),
+            None,
+            "not Ollama"
+        );
+        // The review inherits it, and can let its model think.
+        let review = |toml: &str| {
+            let config = crate::config::Config::parse(toml).unwrap();
+            request_body(&config.reconcile.llm_config(&config.llm), &[])
+                .get("reasoning_effort")
+                .cloned()
+        };
+        assert_eq!(review(""), none);
+        assert_eq!(review("[reconcile]\nextra_body = {}"), None);
+    }
+
+    #[test]
+    fn a_refused_thinking_switch_is_recognised() {
+        let with = serde_json::json!({"reasoning_effort": "none"});
+        let refusal = r#"{"error":"think value \"none\" is not supported for this model"}"#;
+        assert!(refuses_thinking_switch(400, refusal, &with));
+        assert!(
+            !refuses_thinking_switch(400, "prompt too long", &with),
+            "another 400"
+        );
+        assert!(!refuses_thinking_switch(500, refusal, &with));
+        assert!(
+            !refuses_thinking_switch(400, refusal, &serde_json::json!({})),
+            "not sent"
         );
     }
 }
