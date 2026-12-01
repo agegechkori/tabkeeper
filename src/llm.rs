@@ -540,8 +540,8 @@ fn request_body_with_schema(config: &LlmConfig, messages: &[Value], name: &str, 
         StructuredOutput::JsonObject => body["response_format"] = json!({"type": "json_object"}),
         StructuredOutput::None => {}
     }
-    for (key, value) in &config.extra_body {
-        body[key] = value.clone();
+    for (key, value) in config.extra_body() {
+        body[key] = value;
     }
     body
 }
@@ -917,5 +917,18 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("<<<\nSome text\n>>>"), "{prompt}");
+    }
+
+    #[test]
+    fn thinking_is_off_by_default_on_a_local_ollama_only() {
+        let local = LlmConfig::default();
+        assert_eq!(request_body(&local, &[])["reasoning_effort"], "none");
+        let config = crate::config::Config::parse("[llm]\nbase_url = \"https://api.openai.com/v1\"").unwrap();
+        assert!(request_body(&config.llm, &[]).get("reasoning_effort").is_none());
+        let config = crate::config::Config::parse("[llm]\nextra_body = {}").unwrap();
+        assert!(
+            request_body(&config.llm, &[]).get("reasoning_effort").is_none(),
+            "an empty table lets the model think"
+        );
     }
 }

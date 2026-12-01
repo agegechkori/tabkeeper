@@ -349,7 +349,7 @@ pub async fn build(db: &Db, ctx: &RunContext<'_>) -> Result<Report> {
         server: config.llm.base_url.clone(),
         options: config
             .llm
-            .extra_body
+            .extra_body()
             .iter()
             .map(|(k, v)| format!("{k}={}", v.as_str().map_or(v.to_string(), str::to_string)))
             .collect(),
@@ -553,7 +553,8 @@ pub fn warnings(report: &Report) -> Vec<String> {
         if output_per_reply > 1500 {
             out.push(format!(
                 "Average {output_per_reply} output tokens per reply; the model may be thinking before it \
-                 answers. On Ollama, set reasoning_effort = \"none\" in [llm.extra_body]."
+                 answers. On Ollama, set reasoning_effort = \"none\" in [llm.extra_body], or leave the \
+                 table out on a local Ollama."
             ));
         }
         if let Some(context) = report.model.server.as_ref().and_then(|s| s.context_tokens) {

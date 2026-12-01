@@ -21,7 +21,7 @@ cargo build --release
 ./target/release/tabkeeper import urls.txt --model qwen3:4b
 ```
 
-With a thinking model such as `qwen3`, turn thinking off in the config file (see `tabkeeper config`); otherwise each page can take minutes instead of seconds:
+With a thinking model such as `qwen3`, tabkeeper turns thinking off on a local Ollama (port 11434) unless the config sets `[llm.extra_body]`; otherwise each page could take minutes instead of seconds, and replies would run past the cap below. For another server that understands it, set it yourself in the config file (see `tabkeeper config`):
 
 ```toml
 [llm.extra_body]

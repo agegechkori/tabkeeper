@@ -96,7 +96,7 @@ impl ReconcileConfig {
             config.model = model.clone();
         }
         if let Some(extra_body) = &self.extra_body {
-            config.extra_body = extra_body.clone();
+            config.extra_body_set = Some(extra_body.clone());
         }
         if let Some(cap) = self.max_output_tokens {
             config.max_output_tokens = cap;
@@ -225,8 +225,10 @@ pub struct LlmConfig {
     /// Most tokens a reply may have; 0 means no limit.
     pub max_output_tokens: u32,
     /// Extra fields merged into every request body, for server-specific
-    /// options such as turning off a model's thinking step.
-    pub extra_body: serde_json::Map<String, serde_json::Value>,
+    /// options such as turning off a model's thinking step. Unset, see
+    /// `extra_body()`.
+    #[serde(rename = "extra_body")]
+    pub extra_body_set: Option<serde_json::Map<String, serde_json::Value>>,
     /// Retries after a connection error, timeout, HTTP 429 or server error.
     pub retries: u32,
     /// Limit on requests per minute, for cloud APIs; 0 means no limit.
@@ -237,6 +239,30 @@ pub struct LlmConfig {
 }
 
 impl LlmConfig {
+    /// The fields merged into every request: the config's, or, if it sets
+    /// none, on a local Ollama, thinking off (`reasoning_effort = "none"`).
+    /// Thinking models such as qwen3 then answer many times faster and within
+    /// `max_output_tokens`; models that don't think ignore it. Elsewhere
+    /// nothing, as some APIs reject the field. `extra_body = {}` lets a model
+    /// think.
+    pub fn extra_body(&self) -> serde_json::Map<String, serde_json::Value> {
+        if let Some(extra_body) = &self.extra_body_set {
+            return extra_body.clone();
+        }
+        let mut body = serde_json::Map::new();
+        if self.is_local_ollama() {
+            body.insert("reasoning_effort".into(), "none".into());
+        }
+        body
+    }
+
+    /// Whether requests go to Ollama on this computer, at its usual port.
+    fn is_local_ollama(&self) -> bool {
+        url::Url::parse(&self.base_url).is_ok_and(|url| {
+            matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) && url.port() == Some(11434)
+        })
+    }
+
     pub fn prices(&self) -> crate::usage::Prices {
         crate::usage::Prices {
             input_per_mtok: self.price_input_per_mtok,
@@ -266,7 +292,7 @@ impl Default for LlmConfig {
             temperature: 0.2,
             timeout_secs: 300,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
-            extra_body: serde_json::Map::new(),
+            extra_body_set: None,
             retries: 3,
             requests_per_minute: 0,
             price_input_per_mtok: 0.0,
