@@ -127,8 +127,8 @@ struct SentPage {
 struct Received {
     /// New pages, now waiting to be processed.
     added: usize,
-    /// Pages that had failed or were unreachable, waiting again with the
-    /// browser's copy.
+    /// Pages that had failed or were unreachable, waiting again: with the
+    /// browser's copy, the one kept from before, or to be fetched anew.
     retried: usize,
     /// Pages already waiting. A copy sent replaces the one kept.
     waiting: usize,
@@ -153,9 +153,10 @@ struct Received {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct PageOutcome {
     /// added, retried or waiting (it waits to be archived); archived
-    /// (already); failed_before (from an older tabkeeper, which didn't try
-    /// a failed page again without the browser's copy); duplicate (of a page earlier in the request); filtered; not_web;
-    /// invalid.
+    /// (already); failed_before (failed, and sent without the browser's
+    /// copy, which a page not found, behind a login or not HTML needs to be
+    /// tried again); duplicate (of a page earlier in the request); filtered;
+    /// not_web; invalid.
     outcome: &'static str,
     /// The page as the archive knows it (its URL, normalized), to ask about
     /// it later (`/api/pages/status`). Null for a page not in the archive.
@@ -569,22 +570,18 @@ fn accept(shared: &Shared, request: PagesRequest) -> Result<Received> {
         return Ok(received);
     }
     db.in_transaction(|| {
-        for Waiting { url, waits, copy } in &waiting {
+        for Waiting { url, waits, .. } in &waiting {
             match waits {
                 Waits::Added { original, title } => {
                     db.add_page(url, original, title.as_deref(), "browser")?;
                 }
-                // A page that failed is tried again, from the browser's copy
-                // if it came with one, else fetched; so is one sent with a
-                // copy that failed meanwhile, after its status was read:
-                // retry_page only changes failed and unreachable pages.
-                Waits::Retried => {
+                // A page that failed is tried again (from the browser's copy,
+                // the one kept, or fetched); so is one found waiting that
+                // failed after its status was read. retry_page only changes
+                // failed and unreachable pages.
+                Waits::Retried | Waits::Already => {
                     db.retry_page(url)?;
                 }
-                Waits::Already if *copy => {
-                    db.retry_page(url)?;
-                }
-                Waits::Already => {}
             }
             // Left out, a page already waiting keeps its choice.
             if let Some(later) = tags_later {
@@ -651,15 +648,25 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
         let status = db.page_status(&url)?;
         // Sent again, a page that failed or couldn't be fetched is tried
         // again: from the browser's copy if it has one (a page the server
-        // couldn't fetch may work from it), else fetched anew, as settings or
-        // the site may have changed.
-        let retry = matches!(status.as_deref(), Some("failed" | "unreachable"));
+        // couldn't fetch may work from it), else from the copy kept from
+        // before or fetched anew, as settings or the site may have changed.
+        // Without the browser's copy, not a page whose failure won't change
+        // that way: one not found or not HTML would fail again on every send,
+        // and one behind a login could be archived as its sign-in page.
+        let retry = matches!(status.as_deref(), Some("failed" | "unreachable"))
+            && (page.html.is_some()
+                || !matches!(
+                    db.page_error_kind(&url)?.as_deref(),
+                    Some("not_found" | "blocked" | "unsupported_type")
+                ));
         if status.is_some() && status.as_deref() != Some("pending") && !retry {
             received.known += 1;
+            let archived = status.as_deref() == Some("done");
             outcomes.push(Some(PageOutcome {
-                // Already in the archive: what the tab shows now isn't kept,
-                // as the archive keeps its earlier copy of a page.
-                outcome: "archived",
+                // Already in the archive, where what the tab shows now isn't
+                // kept, as the archive keeps its earlier copy of a page; or
+                // failed in a way only the tab's copy can change.
+                outcome: if archived { "archived" } else { "failed_before" },
                 key: Some(url.clone()),
                 kept: false,
                 same_as: None,
@@ -671,7 +678,9 @@ fn keep_copies(shared: &Shared, db: &Db, request: PagesRequest) -> Result<(Recei
         let copy_kept = page.html.is_some();
         // The server has the page once it has a copy of it: this one, or
         // one an earlier request sent for a page still waiting.
-        let kept = copy_kept || fetch::saved_path(&shared.captures, &url).exists();
+        // Not a page tried again without the tab's copy: the tab may be
+        // needed to send it loaded, should it fail again.
+        let kept = copy_kept || (!retry && fetch::saved_path(&shared.captures, &url).exists());
         if let Some(mut html) = page.html {
             fetch::cut_html(&mut html);
             let copy = FetchedPage {
@@ -1463,6 +1472,43 @@ mod tests {
             lock(&shared.db).page_status(down).unwrap().as_deref(),
             Some("pending")
         );
+    }
+
+    #[test]
+    fn a_failed_page_sent_without_its_html_is_tried_again_only_if_that_can_help() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path(), 7343);
+        let pages = ["https://a.example/", "https://b.example/", "https://c.example/"];
+        send(&shared, pages.iter().map(|url| page(url, None)).collect());
+        let db = lock(&shared.db);
+        for (url, kind) in pages.iter().zip(["invalid_reply", "not_found", "blocked"]) {
+            db.conn_execute_for_tests(&format!(
+                "UPDATE pages SET status = 'failed', error_kind = '{kind}', processed_at = '2026-01-01' WHERE url = '{url}'"
+            ))
+            .unwrap();
+        }
+        drop(db);
+        let again = send(&shared, pages.iter().map(|url| page(url, None)).collect());
+        assert_eq!(
+            again.pages,
+            vec![
+                outcome("retried", Some(pages[0]), false),
+                outcome("failed_before", Some(pages[1]), false),
+                outcome("failed_before", Some(pages[2]), false),
+            ]
+        );
+        // With the tab's copy, any page is tried again.
+        let loaded = send(&shared, vec![page(pages[2], Some("<p>Signed in</p>"))]);
+        assert_eq!(loaded.pages, vec![outcome("retried", Some(pages[2]), true)]);
+        // A new page goes before those tried again.
+        send(&shared, vec![page("https://new.example/", None)]);
+        let order: Vec<String> = lock(&shared.db)
+            .pending_pages()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.url)
+            .collect();
+        assert_eq!(order, ["https://new.example/", pages[0], pages[2]]);
     }
 
     #[test]

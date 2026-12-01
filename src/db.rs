@@ -528,7 +528,12 @@ impl Db {
     pub fn pending_pages(&self) -> Result<Vec<PendingPage>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, url, browser_title FROM pages WHERE status = 'pending' ORDER BY id")?;
+            // Pages tried before (sent again after failing) after those never
+            // tried, so pages that keep failing don't hold up new ones.
+            .prepare(
+                "SELECT id, url, browser_title FROM pages WHERE status = 'pending'
+                 ORDER BY processed_at IS NOT NULL, id",
+            )?;
         let rows = stmt.query_map([], |r| {
             Ok(PendingPage {
                 id: r.get(0)?,
@@ -849,6 +854,16 @@ impl Db {
             .conn
             .query_row("SELECT status FROM pages WHERE url = ?1", [url], |r| r.get(0))
             .optional()?)
+    }
+
+    /// Why a page failed or was unreachable, e.g. 'not_found'; None if it
+    /// didn't, or the reason wasn't kept.
+    pub fn page_error_kind(&self, url: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT error_kind FROM pages WHERE url = ?1", [url], |r| r.get(0))
+            .optional()?
+            .flatten())
     }
 
     /// A page's status, its note's file name and when it was last saved.

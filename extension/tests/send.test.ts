@@ -112,11 +112,11 @@ group('sendPages', () => {
 group('describe', () => {
   const received = (fields: Partial<Received>): Received => ({ ...emptyReceived(), ...fields });
 
-  it("doesn't count pages an older tabkeeper didn't try again as archived", () => {
+  it("doesn't count pages that failed and weren't tried again as archived", () => {
     const page = (outcome: string) => ({ outcome, key: 'https://a.example/', kept: false });
     const pages = [page('archived'), page('failed_before'), page('failed_before')];
     expect(describe(received({ known: 3, pages }), 0, 3)).toBe(
-      'Sent 3 tabs: 1 already archived, 2 that had failed, not tried again without the page (reload those tabs and send them again).',
+      'Sent 3 tabs: 1 already archived, 2 that had failed, not tried again without the page (send them again with the tabs loaded).',
     );
     expect(describe(received({ retried: 2 }), 0, 2)).toBe('Sent 2 tabs: 2 that had failed, tried again.');
   });
