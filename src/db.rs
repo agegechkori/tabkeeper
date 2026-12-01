@@ -8,7 +8,7 @@ use crate::tags::TagRow;
 mod review;
 pub use review::{AnalyzedPage, PageTags, SplitPart, TagChange, TagInfo};
 
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 14;
 
 /// Added in version 6: the tag review.
 const REVIEW_TABLES: &str = "
@@ -71,8 +71,20 @@ CREATE TABLE filter_rules (
 
 /// Added in version 13: where the browser sent the page from, for `group:`
 /// filter rules: the name of its tab's group, or '' for a tab in no group.
-/// NULL for a page not sent from a tab (an import).
+/// NULL for a page not sent from a tab (an import). `UNKNOWN_GROUP` for one
+/// whose group isn't known.
 const TAB_GROUP_COLUMN: &str = "ALTER TABLE pages ADD COLUMN tab_group TEXT;";
+
+/// `tab_group` for a page sent from a tab whose group isn't known: the
+/// browser couldn't name it, or the page came before the archive kept groups
+/// (version 14 marks those). No group's name, as names are trimmed.
+pub const UNKNOWN_GROUP: &str = "\u{1}unknown";
+
+/// Version 14: pages sent from the browser before version 13 kept no group,
+/// so group rules would take them for imports. Those still to be read are
+/// marked as in a group that isn't known.
+const UNKNOWN_GROUPS_BEFORE: &str = "UPDATE pages SET tab_group = char(1) || 'unknown'
+    WHERE source = 'browser' AND tab_group IS NULL AND status != 'done';";
 
 /// Added in version 5: the page's own title, as in the browser tab or its
 /// HTML <title>, shown next to the model's title.
@@ -186,8 +198,8 @@ pub struct PendingPage {
     /// It failed at the model last time (an invalid reply, a request the
     /// model's server refused, or one that timed out).
     pub failed_at_model: bool,
-    /// The tab it was sent from: the name of its group, or '' for none.
-    /// None if it wasn't sent from a tab.
+    /// The tab it was sent from: the name of its group, '' for none, or
+    /// `UNKNOWN_GROUP`. None if it wasn't sent from a tab.
     pub tab_group: Option<String>,
 }
 
@@ -204,6 +216,7 @@ pub fn found(tab_group: Option<&str>) -> crate::filter::Found<'_> {
     match tab_group {
         None => Found::Elsewhere,
         Some("") => Found::InTab(None),
+        Some(UNKNOWN_GROUP) => Found::InUnknownGroup,
         Some(group) => Found::InTab(Some(group)),
     }
 }
@@ -408,6 +421,12 @@ impl Db {
                 "BEGIN; {TAB_GROUP_COLUMN} PRAGMA user_version = 13; COMMIT;"
             ))?;
             version = 13;
+        }
+        if version == 13 {
+            conn.execute_batch(&format!(
+                "BEGIN; {UNKNOWN_GROUPS_BEFORE} PRAGMA user_version = 14; COMMIT;"
+            ))?;
+            version = 14;
         }
         if version != SCHEMA_VERSION {
             bail!(
@@ -1301,6 +1320,40 @@ mod tests {
             error TEXT, title TEXT, summary TEXT, lang TEXT, note_file TEXT UNIQUE, added_at TEXT NOT NULL,
             processed_at TEXT
         );";
+
+    #[test]
+    fn marks_pages_sent_from_the_browser_before_groups_were_kept() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        {
+            let db = Db::open(file.path()).unwrap();
+            for (url, source) in [
+                ("https://a.com/", "browser"),
+                ("https://b.com/", "import"),
+                ("https://c.com/", "browser"),
+            ] {
+                db.add_page(url, url, None, source).unwrap();
+            }
+            db.set_tab_group("https://c.com/", "Work").unwrap();
+            db.conn
+                .execute_batch("UPDATE pages SET tab_group = NULL WHERE url != 'https://c.com/'; PRAGMA user_version = 13;")
+                .unwrap();
+        }
+        let db = Db::open(file.path()).unwrap();
+        let groups: Vec<_> = db
+            .pending_pages()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.tab_group)
+            .collect();
+        assert_eq!(
+            groups,
+            [Some(UNKNOWN_GROUP.to_string()), None, Some("Work".to_string())]
+        );
+        assert_eq!(
+            db.pending_pages().unwrap()[0].found(),
+            crate::filter::Found::InUnknownGroup
+        );
+    }
 
     #[test]
     fn migrates_version_seven_keeping_the_order_of_page_tags() {

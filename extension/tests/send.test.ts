@@ -6,6 +6,7 @@ import {
   addReceived,
   batches,
   describe,
+  describeBlocked,
   describeClosing,
   emptyReceived,
   isWebPage,
@@ -330,5 +331,18 @@ group('planClosing', () => {
     expect(both).toHaveLength(3);
     expect(both[2]!.same_as).toBe(1);
     expect(addReceived(one, { ...emptyReceived(), pages: undefined }).pages).toBeUndefined();
+  });
+});
+
+group('describeBlocked', () => {
+  it('says why tabs were left out: by the rules, or in groups the browser doesn\'t name', () => {
+    expect(describeBlocked('Sent 1 tab.', 0, 1)).toBe('Sent 1 tab.');
+    expect(describeBlocked('Sent 1 tab.', 2, 1)).toBe('Sent 1 tab. 2 tabs left out by your block and allow lists, not read or sent.');
+    expect(describeBlocked('Sent 1 tab.', 2, 1, 1)).toBe(
+      "Sent 1 tab. 2 tabs left out by your block and allow lists, not read or sent. 1 tab in tab groups this browser doesn't name, left out while your lists have group rules.",
+    );
+    expect(describeBlocked('', 0, 0, 3)).toBe(
+      "Nothing sent: 3 tabs in tab groups this browser doesn't name, left out while your lists have group rules.",
+    );
   });
 });

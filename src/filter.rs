@@ -302,5 +302,16 @@ mod tests {
         assert!(both.allows_found("https://a.com/", Found::InTab(None)));
         assert!(!both.allows_found(url, Found::InTab(None)));
         assert!(!both.allows(url), "the allow list's other rules still count");
+
+        // A tab whose group isn't known: left out while there are group
+        // rules, of either list, whatever its address.
+        assert!(!deny.allows_found(url, Found::InUnknownGroup));
+        assert!(!both.allows_found("https://a.com/", Found::InUnknownGroup));
+        let plain = filter(FilterMode::Deny, &["domain:b.com"], &[], &[]).unwrap();
+        assert!(
+            plain.allows_found(url, Found::InUnknownGroup),
+            "without group rules it's no matter"
+        );
+        assert!(!plain.allows_found("https://b.com/", Found::InUnknownGroup));
     }
 }

@@ -1,7 +1,7 @@
 import '@/assets/style.css';
 import { browser, type Browser } from 'wxt/browser';
 import { addFilterRule, getFilter, getStatus, removeFilterRule } from '@/utils/api';
-import { domainsOf, normalizeUrl, type FilterRule, type RuleList } from '@/utils/filter';
+import { domainsOf, isGroupRule, normalizeUrl, type FilterRule, type RuleList } from '@/utils/filter';
 import { fuzzyFind } from '@/utils/fuzzy';
 import { openGroups } from '@/utils/groups';
 import { closePinnedItem, DEFAULT_SERVER, loadSettings, serverItem, tokenItem, type Settings } from '@/utils/settings';
@@ -138,8 +138,6 @@ async function loadRules(): Promise<void> {
     listsSay(err instanceof Error ? err.message : String(err), false);
   }
 }
-
-const isGroupRule = (rule: string) => /^\s*group\s*:/.test(rule);
 
 /**
  * What a new allow rule starts to limit, as a question, if it does: the first allow rule limits

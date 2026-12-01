@@ -44,16 +44,14 @@ export interface TabPlace {
 
 /**
  * Whether the rules let each tab through, in order. A tab that isn't on a web page passes. One in
- * a group whose name isn't known doesn't while there are group rules: which they'd decide isn't
- * known either.
+ * a group whose name isn't known doesn't while there are group rules, as on the server.
  */
 export async function allowedBy(rules: FilterRule[], tabs: TabPlace[]): Promise<boolean[]> {
   if (tabs.length === 0) return [];
-  const groupRules = rules.some(({ rule }) => /^\s*group\s*:/.test(rule));
   const wasm = await matcher();
   const input = new TextEncoder().encode(JSON.stringify({
       rules: rules.map(({ rule, list }) => ({ rule, list })),
-      tabs: tabs.map(({ url, group }) => ({ url, group: group ?? null })),
+      tabs: tabs.map(({ url, group, groupUnknown }) => ({ url, group: group ?? null, group_unknown: groupUnknown === true })),
     }));
   // Unsigned: past 2 GiB of memory, JavaScript would read them as negative.
   const ptr = wasm.alloc(input.length) >>> 0;
@@ -74,5 +72,5 @@ export async function allowedBy(rules: FilterRule[], tabs: TabPlace[]): Promise<
       `This extension can't read ${reply.unread.join(', ')} from tabkeeper's lists: update the extension and tabkeeper to the same version.`,
     );
   }
-  return reply.allowed.map((allowed, i) => allowed && !(groupRules && tabs[i]!.groupUnknown));
+  return reply.allowed;
 }

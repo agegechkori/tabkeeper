@@ -5,7 +5,8 @@
  * while they have group rules (`allowedBy`): a block rule must not let a tab through because its
  * group's name couldn't be read.
  */
-import { browser } from 'wxt/browser';
+import { browser, type Browser } from 'wxt/browser';
+import type { SentPage } from './api';
 import type { TabPlace } from './matcher';
 
 /** A tab group as the settings page offers it. */
@@ -57,4 +58,24 @@ export function placeOf(url: string, tab: { groupId?: number }, names: Map<numbe
   const name = names?.get(tab.groupId);
   if (name === undefined) return { url, groupUnknown: true };
   return name ? { url, group: name } : { url };
+}
+
+/**
+ * The tabs as the lists ask about them now, at these addresses (each tab's as it was read): their
+ * groups as they are now, read again, as a tab may have moved since it was listed. A tab closed
+ * since is taken as it was.
+ */
+export async function placesNow(tabs: Browser.tabs.Tab[], urls: string[]): Promise<TabPlace[]> {
+  const [now, names] = await Promise.all([
+    Promise.all(tabs.map((tab) => (tab.id === undefined ? tab : browser.tabs.get(tab.id).catch(() => tab)))),
+    groupNames(),
+  ]);
+  return urls.map((url, i) => placeOf(url, now[i]!, names));
+}
+
+/** The page, sent with its tab's group as `place` has it. */
+export function withPlace(page: SentPage, place: TabPlace): SentPage {
+  const { group: _, group_unknown: __, ...rest } = page;
+  if (place.groupUnknown) return { ...rest, group_unknown: true };
+  return place.group ? { ...rest, group: place.group } : rest;
 }

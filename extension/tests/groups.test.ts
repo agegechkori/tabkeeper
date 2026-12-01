@@ -1,7 +1,7 @@
 import { fakeBrowser } from 'wxt/testing/fake-browser';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { browser } from 'wxt/browser';
-import { groupNames, openGroups, placeOf } from '@/utils/groups';
+import { groupNames, openGroups, placeOf, placesNow, withPlace } from '@/utils/groups';
 
 type Api = { tabGroups?: { query(info: object): Promise<{ id: number; title?: string; color?: string }[]> } };
 const withGroups = (query: Api['tabGroups']) => {
@@ -9,6 +9,7 @@ const withGroups = (query: Api['tabGroups']) => {
 };
 
 afterEach(() => {
+  vi.restoreAllMocks();
   delete (browser as unknown as Api).tabGroups;
   fakeBrowser.reset();
 });
@@ -48,5 +49,25 @@ describe('tab groups, as the lists ask about them', () => {
       ],
     });
     expect(await openGroups()).toEqual([{ name: 'Bank', color: 'red' }, { name: 'Reading', color: undefined }]);
+  });
+
+  it("reads each tab's group again, as it is now, and keeps a closed tab as it was", async () => {
+    withGroups({ query: async () => [{ id: 1, title: 'Bank' }] });
+    vi.spyOn(browser.tabs, 'get').mockImplementation(async (id: number) => {
+      if (id === 2) throw new Error('closed');
+      return { id, groupId: 1 } as never;
+    });
+    const tabs = [{ id: 1, groupId: -1 }, { id: 2, groupId: 7 }] as never[];
+    expect(await placesNow(tabs, ['https://a/', 'https://b/'])).toEqual([
+      { url: 'https://a/', group: 'Bank' },
+      { url: 'https://b/', groupUnknown: true },
+    ]);
+  });
+
+  it('sends a page with its group as placed, and nothing of an older one', () => {
+    const page = { url: 'https://a/', title: 'A', group: 'Old' };
+    expect(withPlace(page, { url: 'https://a/', group: 'Bank' })).toEqual({ url: 'https://a/', title: 'A', group: 'Bank' });
+    expect(withPlace(page, { url: 'https://a/' })).toEqual({ url: 'https://a/', title: 'A' });
+    expect(withPlace(page, { url: 'https://a/', groupUnknown: true })).toEqual({ url: 'https://a/', title: 'A', group_unknown: true });
   });
 });
