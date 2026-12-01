@@ -6,7 +6,7 @@
 
 use serde::Deserialize;
 
-use crate::{Filter, List};
+use crate::{Filter, Found, List};
 
 /// A buffer of `len` bytes for the extension to write into.
 #[unsafe(no_mangle)]
@@ -43,13 +43,21 @@ struct Rule {
 }
 
 #[derive(Deserialize)]
-struct Check {
-    rules: Vec<Rule>,
-    urls: Vec<String>,
+struct Tab {
+    url: String,
+    /// The name of the tab's group; none if it's in none.
+    #[serde(default)]
+    group: Option<String>,
 }
 
-/// `{"rules": [{"rule": ..., "list": "allow" | "deny"}], "urls": [...]}`:
-/// whether the rules let each address through, as `{"allowed": [...]}`,
+#[derive(Deserialize)]
+struct Check {
+    rules: Vec<Rule>,
+    tabs: Vec<Tab>,
+}
+
+/// `{"rules": [{"rule": ..., "list": "allow" | "deny"}], "tabs": [{"url":
+/// ..., "group": ...}]}`: whether the rules let each tab through, as `{"allowed": [...]}`,
 /// decided as the server decides (`Filter::with_added`), and the rules it
 /// couldn't read (`unread`). An address that isn't a web page is let through.
 /// Bad input gets `{"error": ...}`.
@@ -64,9 +72,12 @@ pub unsafe extern "C" fn check(ptr: *mut u8, len: usize) -> u64 {
             let rules: Vec<(String, List)> = check.rules.into_iter().map(|r| (r.rule, r.list)).collect();
             let filter = Filter::default().with_added(&rules);
             let allowed: Vec<bool> = check
-                .urls
+                .tabs
                 .iter()
-                .map(|url| crate::urls::normalize(url).map_or(true, |url| filter.allows(&url)))
+                .map(|tab| {
+                    let found = Found::InTab(tab.group.as_deref());
+                    crate::urls::normalize(&tab.url).map_or(true, |url| filter.allows_found(&url, found))
+                })
                 .collect();
             // A rule it can't read, from a newer or older tabkeeper: the
             // extension won't guess.

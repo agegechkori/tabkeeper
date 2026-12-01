@@ -3,6 +3,7 @@ import { browser, type Browser } from 'wxt/browser';
 import { addFilterRule, getFilter, getStatus, removeFilterRule } from '@/utils/api';
 import { domainsOf, normalizeUrl, type FilterRule, type RuleList } from '@/utils/filter';
 import { fuzzyFind } from '@/utils/fuzzy';
+import { openGroups } from '@/utils/groups';
 import { closePinnedItem, DEFAULT_SERVER, loadSettings, serverItem, tokenItem, type Settings } from '@/utils/settings';
 
 const form = document.querySelector<HTMLFormElement>('#form')!;
@@ -142,7 +143,9 @@ async function loadRules(): Promise<void> {
 async function change(rule: string, to: RuleList, add: boolean): Promise<boolean> {
   if (add && to === 'allow' && !rules.some((r) => r.list === 'allow')) {
     const sure = confirm(
-      `Allow only ${rule}? With an allow rule, only pages matching an allow rule are sent or imported, and blocking still wins over allowing.`,
+      rule.startsWith('group:')
+        ? `Allow only the tabs of the group ${rule.slice('group:'.length)}? With an allow rule, only tabs matching an allow rule are sent, and blocking still wins over allowing. Group rules don't limit what's imported.`
+        : `Allow only ${rule}? With an allow rule, only pages matching an allow rule are sent or imported, and blocking still wins over allowing.`,
     );
     if (!sure) return false;
   }
@@ -167,7 +170,7 @@ addForm.addEventListener('submit', (event) => {
   });
 });
 
-// The open tabs and their domains, to find one to add.
+// The tab groups, open tabs and their domains, to find one to add.
 interface Candidate {
   label: string;
   detail?: string;
@@ -177,7 +180,15 @@ interface Candidate {
 let candidates: Candidate[] = [];
 
 async function loadCandidates(): Promise<void> {
-  const tabs = await browser.tabs.query({}).catch((): Browser.tabs.Tab[] => []);
+  const [tabs, groups] = await Promise.all([browser.tabs.query({}).catch((): Browser.tabs.Tab[] => []), openGroups()]);
+  const grouped = groups.map(
+    ({ name, color }): Candidate => ({
+      label: name,
+      detail: color ? `Tab group (${color}): the tabs in it` : 'Tab group: the tabs in it',
+      rule: `group:${name}`,
+      key: name,
+    }),
+  );
   const pages = new Map<string, Candidate>();
   const domains = new Map<string, Candidate>();
   for (const tab of tabs) {
@@ -189,7 +200,7 @@ async function loadCandidates(): Promise<void> {
       domains.set(domain, { label: domain, detail: 'Domain, with its subdomains', rule: `domain:${domain}`, key: domain });
     }
   }
-  candidates = [...domains.values(), ...pages.values()];
+  candidates = [...grouped, ...domains.values(), ...pages.values()];
 }
 
 function showFound(): void {
@@ -212,7 +223,7 @@ function showFound(): void {
   if (best.length === 0) {
     const none = document.createElement('li');
     none.className = 'empty';
-    none.textContent = 'No open tab or domain matches.';
+    none.textContent = 'No tab group, open tab or domain matches.';
     found.replaceChildren(none);
   }
 }
@@ -220,6 +231,6 @@ function showFound(): void {
 find.addEventListener('focus', () => void loadCandidates().then(showFound));
 find.addEventListener('input', showFound);
 kind.addEventListener('change', () => {
-  value.placeholder = { domain: 'example.com', page: 'https://example.com/a/page', prefix: 'https://example.com/docs/', glob: 'https://*.example.com/*', regex: '^https://example\\.com/' }[kind.value] ?? '';
+  value.placeholder = { domain: 'example.com', page: 'https://example.com/a/page', prefix: 'https://example.com/docs/', glob: 'https://*.example.com/*', regex: '^https://example\\.com/', group: 'Work' }[kind.value] ?? '';
 });
 void loadRules();

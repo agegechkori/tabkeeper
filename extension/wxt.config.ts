@@ -15,7 +15,8 @@ export default defineConfig({
     // tabs: the tabs' URLs and titles. scripting and every site: reading a
     // tab's page as the browser has it. storage: the settings. alarms:
     // checking, while tabs wait to close, whether their pages are archived.
-    permissions: ['tabs', 'scripting', 'storage', 'alarms'],
+    // tabGroups: the names of tab groups, for the lists' group rules.
+    permissions: ['tabs', 'scripting', 'storage', 'alarms', 'tabGroups'],
     host_permissions: ['<all_urls>'],
     content_security_policy: manifestVersion === 3 ? { extension_pages: CSP } : CSP,
     ...(browser === 'firefox'

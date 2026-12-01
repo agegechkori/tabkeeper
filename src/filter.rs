@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 
 use crate::config::{FilterConfig, FilterMode};
-pub use tabkeeper_filter::{Filter, List, Source};
+pub use tabkeeper_filter::{Filter, Found, List, Source};
 
 /// A filter from tabkeeper's config.
 pub trait FromConfig: Sized {
@@ -223,5 +223,31 @@ mod tests {
         let f = base.with_added(&[("future:x".into(), List::Allow), ("regex:(".into(), List::Deny)]);
         assert!(!f.allows("https://example.com/"));
         assert_eq!(f.unread(), ["future:x", "regex:("]);
+    }
+
+    #[test]
+    fn group_rules_ask_about_tabs_only() {
+        assert_eq!(Filter::canonical("group: Work ").unwrap(), "group:Work");
+        assert!(Filter::canonical("group:  ").is_err());
+        let deny = filter(FilterMode::Deny, &["group:Bank stuff"], &[], &[]).unwrap();
+        let url = "https://example.com/";
+        assert!(
+            !deny.allows_found(url, Found::InTab(Some(" bank STUFF"))),
+            "trimmed, case aside"
+        );
+        assert!(deny.allows_found(url, Found::InTab(Some("Work"))));
+        assert!(deny.allows_found(url, Found::InTab(None)));
+        assert!(deny.allows(url), "an import isn't in a group");
+
+        let allow = filter(FilterMode::Allow, &["group:Work"], &[], &[]).unwrap();
+        assert!(allow.allows_found(url, Found::InTab(Some("work"))));
+        assert!(!allow.allows_found(url, Found::InTab(None)), "a tab in no group");
+        assert!(allow.allows(url), "group rules alone leave imports be");
+
+        let both = filter(FilterMode::Allow, &["group:Work", "domain:a.com"], &[], &[]).unwrap();
+        assert!(both.allows_found(url, Found::InTab(Some("Work"))));
+        assert!(both.allows_found("https://a.com/", Found::InTab(None)));
+        assert!(!both.allows_found(url, Found::InTab(None)));
+        assert!(!both.allows(url), "the allow list's other rules still count");
     }
 }

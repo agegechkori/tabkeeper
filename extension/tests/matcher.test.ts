@@ -6,13 +6,16 @@ import { allowedBy, useMatcher } from '@/utils/matcher';
 // tabkeeper's own rules, built as WebAssembly by `npm run wasm` (run before the tests).
 beforeAll(() => useMatcher(readFileSync(new URL('../public/filter.wasm', import.meta.url))));
 
+/** Tabs in no group. */
+const tabs = (...urls: string[]) => urls.map((url) => ({ url }));
+
 const block = (...rules: string[]): FilterRule[] => rules.map((rule) => ({ rule, list: 'deny', from: 'added' }));
 
 describe("the lists, decided by tabkeeper's own rules in the extension", () => {
   it('blocks by each kind of rule, as the server does', async () => {
     const rules = block('domain:bank.example.com', 'glob:https://*.corp.internal/*', 'regex:^https://mail\\.google\\.com/', 'prefix:http://localhost');
     expect(
-      await allowedBy(rules, [
+      await allowedBy(rules, tabs(
         'https://bank.example.com/login',
         'https://www.bank.example.com/',
         'https://notbank.example.com/',
@@ -21,7 +24,7 @@ describe("the lists, decided by tabkeeper's own rules in the extension", () => {
         'http://localhost:3000/',
         'https://en.wikipedia.org/wiki/Rust',
         'chrome://settings',
-      ]),
+      )),
     ).toEqual([false, false, true, false, false, false, true, true]);
   });
 
@@ -35,14 +38,14 @@ describe("the lists, decided by tabkeeper's own rules in the extension", () => {
       'domain:d.example',
     );
     expect(
-      await allowedBy(rules, [
+      await allowedBy(rules, tabs(
         'https://a.example/x',
         'https://b.example/private/x',
         'https://c.example/a%5Eb',
         'https://xn--bcher-kva.de/',
         'https://d.example./',
         'https://e.example/',
-      ]),
+      )),
     ).toEqual([false, false, false, false, false, true]);
   });
 
@@ -52,19 +55,36 @@ describe("the lists, decided by tabkeeper's own rules in the extension", () => {
       { rule: 'prefix:https://en.wikipedia.org/wiki/Special:', list: 'deny', from: 'config' },
     ];
     expect(
-      await allowedBy(rules, ['https://en.wikipedia.org/wiki/Rust', 'https://en.wikipedia.org/wiki/Special:Random', 'https://github.com/']),
+      await allowedBy(rules, tabs('https://en.wikipedia.org/wiki/Rust', 'https://en.wikipedia.org/wiki/Special:Random', 'https://github.com/')),
     ).toEqual([true, false, false]);
   });
 
   it('reads addresses and prefixes as the server writes them: who signs in, case, ports and trailing dots aside', async () => {
     const rules = block('prefix:HTTPS://Bank.Example.com:443/', 'page:https://c.example/x');
     expect(
-      await allowedBy(rules, ['https://u@bank.example.com./a', 'https://c.example./x', 'https://other.example/']),
+      await allowedBy(rules, tabs('https://u@bank.example.com./a', 'https://c.example./x', 'https://other.example/')),
     ).toEqual([false, false, true]);
   });
 
+  it("asks group rules about the tab's group, by its name, case aside", async () => {
+    const rules: FilterRule[] = [
+      { rule: 'group:Reading', list: 'allow', from: 'added' },
+      { rule: 'domain:docs.example', list: 'allow', from: 'added' },
+      { rule: 'group:Bank', list: 'deny', from: 'added' },
+    ];
+    expect(
+      await allowedBy(rules, [
+        { url: 'https://a.example/', group: 'reading' },
+        { url: 'https://a.example/' },
+        { url: 'https://a.example/', group: 'Work' },
+        { url: 'https://docs.example/x' },
+        { url: 'https://docs.example/x', group: 'BANK' },
+      ]),
+    ).toEqual([true, false, false, true, false]);
+  });
+
   it("won't guess about a rule it can't read: it stops the send", async () => {
-    await expect(allowedBy(block('future:x'), ['https://example.com/'])).rejects.toThrow(/can't read future:x/);
+    await expect(allowedBy(block('future:x'), tabs('https://example.com/'))).rejects.toThrow(/can't read future:x/);
   });
 });
 
