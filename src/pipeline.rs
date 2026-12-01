@@ -230,6 +230,7 @@ pub async fn process_pending<F: Fetcher, L: Llm>(
             semaphores: RefCell::default(),
         },
         model_failures: Cell::new(0),
+        model_failure_weight: Cell::new(0),
         retried_failures_stop,
         fetch_secs: Cell::new(0.0),
         model_secs: Cell::new(0.0),
@@ -351,6 +352,9 @@ struct Run<'r, F, L> {
     domains: DomainLimiter,
     /// Pages in a row that failed at the model.
     model_failures: Cell<usize>,
+    /// The same pages, weighed: `RETRIES_PER_FAILURE` for a page never
+    /// tried, 1 for one tried again in `serve`.
+    model_failure_weight: Cell<usize>,
     /// `RunOptions::retried_failures_stop`.
     retried_failures_stop: bool,
     fetch_secs: Cell<f64>,
@@ -367,6 +371,11 @@ struct Run<'r, F, L> {
 /// The pages keep their failed stubs, so a run can't get stuck on pages that
 /// really are bad; --retry-failed brings them back after a settings fix.
 const MODEL_FAILURE_STREAK: usize = 5;
+/// In `serve`, how many pages tried again (`RunOptions::retried_failures_stop`
+/// false) weigh as much, toward that stop, as one page never tried: tabs of
+/// pages that keep failing come with every send, but a model that's really
+/// broken still stops the run, after 4 times as many.
+const RETRIES_PER_FAILURE: usize = 4;
 
 impl<F: Fetcher, L: Llm> Run<'_, F, L> {
     /// Whether starting another page could cross a budget limit: the tokens
@@ -547,6 +556,7 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
         let summary = match result {
             Ok(summary) => {
                 self.model_failures.set(0);
+                self.model_failure_weight.set(0);
                 summary
             }
             Err(err) => {
@@ -563,12 +573,14 @@ impl<F: Fetcher, L: Llm> Run<'_, F, L> {
                 )? {
                     return Ok(Outcome::Waits);
                 }
-                // A page tried again that fails again says nothing new about
-                // the model: it doesn't count toward stopping the run.
-                let counts = !page.tried_before || self.retried_failures_stop;
-                let streak = self.model_failures.get() + usize::from(counts);
+                // A page tried again that fails again says less about the
+                // model: in `serve` it weighs a quarter toward stopping the run.
+                let light = page.tried_before && !self.retried_failures_stop;
+                let streak = self.model_failures.get() + 1;
                 self.model_failures.set(streak);
-                if streak >= MODEL_FAILURE_STREAK {
+                let weight = self.model_failure_weight.get() + if light { 1 } else { RETRIES_PER_FAILURE };
+                self.model_failure_weight.set(weight);
+                if weight >= MODEL_FAILURE_STREAK * RETRIES_PER_FAILURE {
                     let stop = anyhow::anyhow!(
                         "{streak} pages in a row failed at the model, the last one with: {message}. This \
                          usually means a problem with the model or its settings rather than with the pages, \
@@ -1636,11 +1648,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("5 pages in a row failed at the model"));
-        // `serve`, where tabs of pages that keep failing come again: it goes on.
+        // `serve`, where tabs of pages that keep failing come again: it goes on...
         let stats = run_counting_retries(&mut tried_again(), &FakeLlm::new(vec![Err("reject"); 6]), false)
             .await
             .unwrap();
         assert_eq!(stats.failed, 6);
+        // ...but a model that's really broken stops it after 4 times as many.
+        let urls: Vec<String> = (0..21).map(|i| format!("https://site{i}.com/")).collect();
+        let mut db = db_with(&urls.iter().map(String::as_str).collect::<Vec<_>>());
+        db.conn_execute_for_tests("UPDATE pages SET processed_at = '2026-01-01'")
+            .unwrap();
+        let err = run_counting_retries(&mut db, &FakeLlm::new(vec![Err("reject"); 21]), false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("20 pages in a row failed at the model"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]
