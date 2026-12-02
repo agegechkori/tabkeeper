@@ -266,11 +266,21 @@ export async function sendPages(
 
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
-/** What `describe` said, and how many tabs the block and allow lists kept from being read or sent. */
-export function describeBlocked(said: string, blocked: number, sent: number): string {
-  if (blocked === 0) return said;
-  const skipped = `${count(blocked, 'tab', 'tabs')} left out by your block and allow lists, not read or sent`;
-  return sent === 0 ? `Nothing sent: ${skipped}.` : `${said} ${skipped.charAt(0).toUpperCase()}${skipped.slice(1)}.`;
+/**
+ * What `describe` said, and how many tabs the block and allow lists kept from being read or sent:
+ * by their rules (`blocked`), or as tabs in groups the browser doesn't name while the lists have
+ * group rules (`unnamed`).
+ */
+export function describeBlocked(said: string, blocked: number, sent: number, unnamed = 0): string {
+  const skipped = [
+    ...(blocked > 0 ? [`${count(blocked, 'tab', 'tabs')} left out by your block and allow lists, not read or sent`] : []),
+    ...(unnamed > 0
+      ? [`${count(unnamed, 'tab', 'tabs')} in tab groups this browser doesn't name, left out while your lists have group rules`]
+      : []),
+  ];
+  if (skipped.length === 0) return said;
+  if (sent === 0) return `Nothing sent: ${skipped.join('; ')}.`;
+  return `${said} ${skipped.map((s) => `${s.charAt(0).toUpperCase()}${s.slice(1)}.`).join(' ')}`;
 }
 
 /** What happened to the tabs, in a sentence. */

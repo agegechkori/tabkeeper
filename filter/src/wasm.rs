@@ -48,6 +48,9 @@ struct Tab {
     /// The name of the tab's group; none if it's in none.
     #[serde(default)]
     group: Option<String>,
+    /// In a group whose name couldn't be read (`Found::InUnknownGroup`).
+    #[serde(default)]
+    group_unknown: bool,
 }
 
 #[derive(Deserialize)]
@@ -75,7 +78,11 @@ pub unsafe extern "C" fn check(ptr: *mut u8, len: usize) -> u64 {
                 .tabs
                 .iter()
                 .map(|tab| {
-                    let found = Found::InTab(tab.group.as_deref());
+                    let found = if tab.group_unknown {
+                        Found::InUnknownGroup
+                    } else {
+                        Found::InTab(tab.group.as_deref())
+                    };
                     crate::urls::normalize(&tab.url).map_or(true, |url| filter.allows_found(&url, found))
                 })
                 .collect();

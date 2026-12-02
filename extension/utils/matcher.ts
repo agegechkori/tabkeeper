@@ -38,15 +38,20 @@ function matcher(): Promise<Exports> {
 export interface TabPlace {
   url: string;
   group?: string;
+  /** In a group whose name couldn't be read (`placeOf`). */
+  groupUnknown?: boolean;
 }
 
-/** Whether the rules let each tab through, in order. A tab that isn't on a web page passes. */
+/**
+ * Whether the rules let each tab through, in order. A tab that isn't on a web page passes. One in
+ * a group whose name isn't known doesn't while there are group rules, as on the server.
+ */
 export async function allowedBy(rules: FilterRule[], tabs: TabPlace[]): Promise<boolean[]> {
   if (tabs.length === 0) return [];
   const wasm = await matcher();
   const input = new TextEncoder().encode(JSON.stringify({
       rules: rules.map(({ rule, list }) => ({ rule, list })),
-      tabs: tabs.map(({ url, group }) => ({ url, group: group ?? null })),
+      tabs: tabs.map(({ url, group, groupUnknown }) => ({ url, group: group ?? null, group_unknown: groupUnknown === true })),
     }));
   // Unsigned: past 2 GiB of memory, JavaScript would read them as negative.
   const ptr = wasm.alloc(input.length) >>> 0;

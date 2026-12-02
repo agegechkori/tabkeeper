@@ -5,6 +5,9 @@
 
 export type RuleList = 'allow' | 'deny';
 
+/** Whether a rule is on a tab group (`group:`). */
+export const isGroupRule = (rule: string) => /^\s*group\s*:/.test(rule);
+
 /** One rule, as the server lists it. */
 export interface FilterRule {
   rule: string;
