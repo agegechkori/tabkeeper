@@ -48,6 +48,10 @@ pub fn write_connection(port: u16, token: &str) -> Result<()> {
     let Some(path) = connection_path() else {
         bail!("this system has no folder for tabkeeper's settings");
     };
+    write_connection_at(&path, port, token)
+}
+
+fn write_connection_at(path: &Path, port: u16, token: &str) -> Result<()> {
     let connection = Connection {
         server: format!("http://127.0.0.1:{port}"),
         token: token.to_string(),
@@ -55,8 +59,11 @@ pub fn write_connection(port: u16, token: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    crate::server::write_private(&path, &serde_json::to_string_pretty(&connection)?)
-        .with_context(|| format!("writing {}", path.display()))
+    // Written aside, then moved in place: the host never reads half a file.
+    let aside = path.with_extension("json.new");
+    crate::server::write_private(&aside, &serde_json::to_string_pretty(&connection)?)
+        .with_context(|| format!("writing {}", aside.display()))?;
+    std::fs::rename(&aside, path).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Reads one message as browsers send them: its length in 4 bytes, in the
@@ -133,8 +140,8 @@ pub struct Target {
 }
 
 /// Chrome's kin: name, its folder under the OS's folder for it (macOS:
-/// Application Support; Windows: Local AppData; Linux: ~/.config), and its
-/// registry key on Windows.
+/// Application Support; Windows: Local AppData, its profiles in `User Data`
+/// there; Linux: ~/.config), and its registry key on Windows.
 const CHROMIUMS: [(&str, &str, &str, &str); 5] = [
     (
         "Chrome",
@@ -158,84 +165,126 @@ const CHROMIUMS: [(&str, &str, &str, &str); 5] = [
     ("Vivaldi", "Vivaldi", "vivaldi", r"Software\Vivaldi"),
 ];
 
-/// The browsers installed for this user, as their folders show.
-///
-/// Brave on macOS reads hosts from Chrome's folder, not its own (tried with
-/// Brave 1.x in 2026), so Brave is told in both places on every system.
+/// Which system's folders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    Mac,
+    Windows,
+    Linux,
+}
+
+impl Os {
+    fn this() -> Os {
+        if cfg!(target_os = "macos") {
+            Os::Mac
+        } else if cfg!(windows) {
+            Os::Windows
+        } else {
+            Os::Linux
+        }
+    }
+}
+
+/// The user's folders browsers keep their files in.
+#[derive(Debug, Clone)]
+pub struct Places {
+    pub home: PathBuf,
+    /// Application Support (macOS), roaming AppData (Windows).
+    pub data: PathBuf,
+    /// Local AppData (Windows).
+    pub local: PathBuf,
+    /// ~/.config (Linux).
+    pub config: PathBuf,
+}
+
+/// The browsers installed for this user.
 pub fn targets() -> Vec<Target> {
     let Some(base) = directories::BaseDirs::new() else {
         return Vec::new();
     };
+    let places = Places {
+        home: base.home_dir().to_path_buf(),
+        data: base.data_dir().to_path_buf(),
+        local: base.data_local_dir().to_path_buf(),
+        config: base.config_dir().to_path_buf(),
+    };
+    targets_in(Os::this(), &places)
+}
+
+/// The browsers installed in `places`, as files only they write show (a
+/// browser's folder alone may be ours: Brave's manifest goes in Chrome's).
+///
+/// Brave on macOS reads hosts from Chrome's folder, not its own (tried with
+/// Brave 1.x in 2026), so Brave is told in both places on every system.
+pub fn targets_in(os: Os, places: &Places) -> Vec<Target> {
     let mut out = Vec::new();
-    let chrome = &CHROMIUMS[0];
     for entry in &CHROMIUMS {
         let (browser, mac, linux, _) = *entry;
         let mut also = vec![*entry];
         if browser == "Brave" {
-            also.push(*chrome);
+            also.push(CHROMIUMS[0]);
         }
-        let target = if cfg!(target_os = "macos") {
-            let support = base.data_dir();
-            support.join(mac).is_dir().then(|| Target {
-                browser,
-                family: Family::Chromium,
-                dirs: also
-                    .iter()
-                    .map(|e| support.join(e.1).join("NativeMessagingHosts"))
+        let (installed, dirs, keys) = match os {
+            Os::Mac => (
+                places.data.join(mac),
+                also.iter()
+                    .map(|e| places.data.join(e.1).join("NativeMessagingHosts"))
                     .collect(),
-                keys: Vec::new(),
-            })
-        } else if cfg!(windows) {
-            // Windows names Edge's folder Microsoft\Edge.
-            let folder = if browser == "Edge" { "Microsoft/Edge" } else { mac };
-            base.data_local_dir().join(folder).is_dir().then(|| Target {
-                browser,
-                family: Family::Chromium,
-                dirs: Vec::new(),
-                keys: also
-                    .iter()
-                    .map(|e| format!(r"{}\NativeMessagingHosts\{HOST_NAME}", e.3))
+                Vec::new(),
+            ),
+            Os::Windows => {
+                // Windows names Edge's folder Microsoft\Edge.
+                let folder = if browser == "Edge" { "Microsoft/Edge" } else { mac };
+                (
+                    places.local.join(folder).join("User Data"),
+                    Vec::new(),
+                    also.iter()
+                        .map(|e| format!(r"{}\NativeMessagingHosts\{HOST_NAME}", e.3))
+                        .collect(),
+                )
+            }
+            Os::Linux => (
+                places.config.join(linux),
+                also.iter()
+                    .map(|e| places.config.join(e.2).join("NativeMessagingHosts"))
                     .collect(),
-            })
-        } else {
-            let config = base.config_dir();
-            config.join(linux).is_dir().then(|| Target {
-                browser,
-                family: Family::Chromium,
-                dirs: also
-                    .iter()
-                    .map(|e| config.join(e.2).join("NativeMessagingHosts"))
-                    .collect(),
-                keys: Vec::new(),
-            })
+                Vec::new(),
+            ),
         };
-        out.extend(target);
+        if installed.join("Local State").is_file() {
+            out.push(Target {
+                browser,
+                family: Family::Chromium,
+                dirs,
+                keys,
+            });
+        }
     }
-    let home = base.home_dir();
-    let firefox = if cfg!(target_os = "macos") {
-        let support = base.data_dir();
-        support.join("Firefox").is_dir().then(|| Target {
-            browser: "Firefox",
-            family: Family::Firefox,
-            dirs: vec![support.join("Mozilla/NativeMessagingHosts")],
-            keys: Vec::new(),
-        })
-    } else if cfg!(windows) {
-        base.data_dir().join("Mozilla/Firefox").is_dir().then(|| Target {
-            browser: "Firefox",
-            family: Family::Firefox,
-            dirs: Vec::new(),
-            keys: vec![format!(r"Software\Mozilla\NativeMessagingHosts\{HOST_NAME}")],
-        })
-    } else {
-        home.join(".mozilla/firefox").is_dir().then(|| Target {
-            browser: "Firefox",
-            family: Family::Firefox,
-            dirs: vec![home.join(".mozilla/native-messaging-hosts")],
-            keys: Vec::new(),
-        })
+    let (profiles, dirs, keys) = match os {
+        Os::Mac => (
+            places.data.join("Firefox"),
+            vec![places.data.join("Mozilla/NativeMessagingHosts")],
+            Vec::new(),
+        ),
+        Os::Windows => (
+            places.data.join("Mozilla/Firefox"),
+            Vec::new(),
+            vec![format!(r"Software\Mozilla\NativeMessagingHosts\{HOST_NAME}")],
+        ),
+        Os::Linux => (
+            places.home.join(".mozilla/firefox"),
+            vec![places.home.join(".mozilla/native-messaging-hosts")],
+            Vec::new(),
+        ),
     };
-    out.extend(firefox);
+    if profiles.join("profiles.ini").is_file() {
+        out.push(Target {
+            browser: "Firefox",
+            family: Family::Firefox,
+            dirs,
+            keys,
+        });
+    }
     out
 }
 
@@ -275,14 +324,19 @@ pub fn connect(targets: &[Target]) -> Result<Vec<String>> {
     let Some(dir) = config_dir() else {
         bail!("this system has no folder for tabkeeper's settings");
     };
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let exe = std::env::current_exe().context("finding this program")?;
+    connect_in(&dir, &exe, targets)
+}
+
+/// `connect`, with the launcher for `exe` in `dir`.
+pub fn connect_in(dir: &Path, exe: &Path, targets: &[Target]) -> Result<Vec<String>> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let launcher_path = dir.join(if cfg!(windows) {
         "native-host.bat"
     } else {
         "native-host"
     });
-    std::fs::write(&launcher_path, launcher(&exe))
+    std::fs::write(&launcher_path, launcher(exe))
         .with_context(|| format!("writing {}", launcher_path.display()))?;
     #[cfg(unix)]
     {
@@ -391,5 +445,127 @@ mod tests {
             launcher(Path::new("/opt/it's here/tabkeeper")),
             "#!/bin/sh\nexec '/opt/it'\\''s here/tabkeeper' native-host \"$@\"\n"
         );
+    }
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+
+    fn places(home: &Path) -> Places {
+        Places {
+            home: home.to_path_buf(),
+            data: home.join("data"),
+            local: home.join("local"),
+            config: home.join("config"),
+        }
+    }
+
+    fn names(targets: &[Target]) -> Vec<&str> {
+        targets.iter().map(|t| t.browser).collect()
+    }
+
+    #[test]
+    fn tells_the_browsers_installed_and_brave_in_chromes_place_too() {
+        let home = tempfile::tempdir().unwrap();
+        let p = places(home.path());
+        touch(&p.data.join("BraveSoftware/Brave-Browser/Local State"));
+        touch(&p.data.join("Firefox/profiles.ini"));
+        // A folder alone isn't a browser.
+        std::fs::create_dir_all(p.data.join("Vivaldi")).unwrap();
+        let targets = targets_in(Os::Mac, &p);
+        assert_eq!(names(&targets), ["Brave", "Firefox"]);
+        let chrome_hosts = p.data.join("Google/Chrome/NativeMessagingHosts");
+        assert_eq!(
+            targets[0].dirs,
+            [
+                p.data.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
+                chrome_hosts.clone()
+            ]
+        );
+
+        let ours = home.path().join("tabkeeper");
+        let told = connect_in(&ours, Path::new("/x/tabkeeper"), &targets).unwrap();
+        assert_eq!(told, ["Brave", "Firefox"]);
+        let read = |path: PathBuf| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let launcher_path = ours.join("native-host");
+        let chromium = read(chrome_hosts.join("tabkeeper.json"));
+        assert_eq!(chromium, manifest(Family::Chromium, &launcher_path));
+        assert_eq!(
+            read(p.data.join("Mozilla/NativeMessagingHosts/tabkeeper.json")),
+            manifest(Family::Firefox, &launcher_path)
+        );
+        assert!(
+            std::fs::read_to_string(&launcher_path)
+                .unwrap()
+                .contains("'/x/tabkeeper' native-host")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&launcher_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        // Chrome's folder, made for Brave, doesn't pass for Chrome.
+        assert_eq!(names(&targets_in(Os::Mac, &p)), ["Brave", "Firefox"]);
+    }
+
+    #[test]
+    fn knows_where_windows_and_linux_keep_them() {
+        let home = tempfile::tempdir().unwrap();
+        let p = places(home.path());
+        touch(&p.local.join("BraveSoftware/Brave-Browser/User Data/Local State"));
+        touch(&p.local.join("Microsoft/Edge/User Data/Local State"));
+        touch(&p.data.join("Mozilla/Firefox/profiles.ini"));
+        let windows = targets_in(Os::Windows, &p);
+        assert_eq!(names(&windows), ["Brave", "Edge", "Firefox"]);
+        assert_eq!(
+            windows[0].keys,
+            [
+                r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\tabkeeper",
+                r"Software\Google\Chrome\NativeMessagingHosts\tabkeeper",
+            ]
+        );
+        assert_eq!(
+            windows[1].keys,
+            [r"Software\Microsoft\Edge\NativeMessagingHosts\tabkeeper"]
+        );
+        assert_eq!(
+            windows[2].keys,
+            [r"Software\Mozilla\NativeMessagingHosts\tabkeeper"]
+        );
+        assert!(windows.iter().all(|t| t.dirs.is_empty()));
+
+        touch(&p.config.join("google-chrome/Local State"));
+        touch(&p.home.join(".mozilla/firefox/profiles.ini"));
+        let linux = targets_in(Os::Linux, &p);
+        assert_eq!(names(&linux), ["Chrome", "Firefox"]);
+        assert_eq!(
+            linux[0].dirs,
+            [p.config.join("google-chrome/NativeMessagingHosts")]
+        );
+        assert_eq!(linux[1].dirs, [p.home.join(".mozilla/native-messaging-hosts")]);
+        assert!(linux.iter().all(|t| t.keys.is_empty()));
+    }
+
+    #[test]
+    fn writes_the_connection_whole_for_its_user_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connection.json");
+        write_connection_at(&path, 7400, "secret").unwrap();
+        write_connection_at(&path, 7401, "secret").unwrap();
+        assert_eq!(
+            answer(Some(&path)),
+            serde_json::json!({"server": "http://127.0.0.1:7401", "token": "secret"})
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }

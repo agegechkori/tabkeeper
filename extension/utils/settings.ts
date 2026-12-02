@@ -13,6 +13,11 @@ export interface Settings {
 
 export const serverItem = storage.defineItem<string>('local:server', { fallback: DEFAULT_SERVER });
 export const tokenItem = storage.defineItem<string>('local:token', { fallback: '' });
+/**
+ * The settings came from `tabkeeper native-host`, or agreed with it: it may replace them when they
+ * stop working. Settings typed in for another server aren't replaced: they may be another archive's.
+ */
+export const foundItem = storage.defineItem<boolean>('local:settingsFound', { fallback: false });
 /** Send pages for summaries only, leaving their tags to `tabkeeper revise-tags`. */
 export const tagsLaterItem = storage.defineItem<boolean>('local:tagsLater', { fallback: false });
 /** When sent tabs close. */

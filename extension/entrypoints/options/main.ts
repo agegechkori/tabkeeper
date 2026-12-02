@@ -3,9 +3,9 @@ import { browser, type Browser } from 'wxt/browser';
 import { addFilterRule, getFilter, getStatus, removeFilterRule } from '@/utils/api';
 import { domainsOf, normalizeUrl, type FilterRule, type RuleList } from '@/utils/filter';
 import { fuzzyFind } from '@/utils/fuzzy';
-import { findServer } from '@/utils/native';
+import { findServer, keepFound } from '@/utils/native';
 import { openGroups } from '@/utils/groups';
-import { closePinnedItem, DEFAULT_SERVER, loadSettings, serverItem, tokenItem, type Settings } from '@/utils/settings';
+import { closePinnedItem, DEFAULT_SERVER, foundItem, loadSettings, serverItem, tokenItem, type Settings } from '@/utils/settings';
 
 const form = document.querySelector<HTMLFormElement>('#form')!;
 const server = document.querySelector<HTMLInputElement>('#server')!;
@@ -47,7 +47,7 @@ async function discover(): Promise<boolean> {
     say(`tabkeeper can't say where it is: ${found.problem}.`, false);
     return false;
   }
-  await Promise.all([serverItem.setValue(found.settings.server), tokenItem.setValue(found.settings.token)]);
+  await keepFound(found.settings);
   await showSaved();
   await test();
   return true;
@@ -56,7 +56,11 @@ async function discover(): Promise<boolean> {
 form.addEventListener('submit', (event) => {
   event.preventDefault();
   const settings = entered();
-  void Promise.all([serverItem.setValue(settings.server), tokenItem.setValue(settings.token)])
+  void Promise.all([
+    serverItem.setValue(settings.server),
+    tokenItem.setValue(settings.token),
+    foundItem.setValue(false),
+  ])
     .then(test)
     .then(loadRules);
 });

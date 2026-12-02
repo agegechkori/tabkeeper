@@ -3,7 +3,7 @@ import { fakeBrowser } from 'wxt/testing/fake-browser';
 import { browser } from 'wxt/browser';
 import { getPageStates, getStatus, postPages, ServerError } from '@/utils/api';
 import { resetLookups } from '@/utils/native';
-import { loadSettings } from '@/utils/settings';
+import { foundItem, loadSettings } from '@/utils/settings';
 
 const settings = { server: 'http://127.0.0.1:7343', token: 'secret' };
 
@@ -101,20 +101,56 @@ describe('the server API', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('asks tabkeeper where it is when the settings fail, keeps the answer, and sends again', async () => {
+  /** A server at 7400 that takes only the token 'fresh'; tabkeeper says so. */
+  function freshServer() {
     const send = native(async () => ({ server: 'http://127.0.0.1:7400', token: 'fresh' }));
-    const fetch = vi.fn(async (url: URL, init?: RequestInit) => {
-      const token = (init?.headers as Record<string, string>).Authorization;
-      return String(url).startsWith('http://127.0.0.1:7400') && token === 'Bearer fresh'
-        ? new Response(JSON.stringify({ done: 5 }), { status: 200 })
-        : new Response('wrong or missing token', { status: 401 });
-    });
-    vi.stubGlobal('fetch', fetch);
-    expect((await getStatus(settings)).done).toBe(5);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: URL, init?: RequestInit) => {
+        const token = (init?.headers as Record<string, string>).Authorization;
+        return String(url).startsWith('http://127.0.0.1:7400') && token === 'Bearer fresh'
+          ? new Response(JSON.stringify({ done: 5 }), { status: 200 })
+          : new Response('wrong or missing token', { status: 401 });
+      }),
+    );
+    return send;
+  }
+
+  it('asks tabkeeper where it is when it has no settings, keeps the answer, and sends again', async () => {
+    const send = freshServer();
+    expect((await getStatus({ ...settings, token: '' })).done).toBe(5);
     expect(send).toHaveBeenCalledWith('tabkeeper', { type: 'connection' });
     expect(await loadSettings()).toEqual({ server: 'http://127.0.0.1:7400', token: 'fresh' });
-    // With no token at all, too.
-    expect((await getStatus({ ...settings, token: '' })).done).toBe(5);
+    expect(await foundItem.getValue()).toBe(true);
+  });
+
+  it('follows tabkeeper to another server when the settings came from it', async () => {
+    freshServer();
+    await foundItem.setValue(true);
+    expect((await getStatus(settings)).done).toBe(5);
+    expect(await loadSettings()).toEqual({ server: 'http://127.0.0.1:7400', token: 'fresh' });
+  });
+
+  it("doesn't trade settings typed in for another server's, which may be another archive", async () => {
+    const send = freshServer();
+    await expect(getStatus(settings)).rejects.toThrow(/refused the token/);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await loadSettings()).token).toBe('');
+    // The same server with a wrong token: tabkeeper knows the right one.
+    resetLookups();
+    expect((await getStatus({ server: 'http://127.0.0.1:7400', token: 'typo' })).done).toBe(5);
+  });
+
+  it('lets tabkeeper replace typed settings once they agree with it', async () => {
+    // The server is down, and tabkeeper names the same one: they agree.
+    native(async () => settings);
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+    await expect(getStatus(settings)).rejects.toThrow(/Can't reach/);
+    expect(await foundItem.getValue()).toBe(true);
+    // It comes back on another port.
+    resetLookups();
+    freshServer();
+    expect((await getStatus(settings)).done).toBe(5);
   });
 
   it("says what went wrong when tabkeeper can't help, and doesn't ask again at once", async () => {

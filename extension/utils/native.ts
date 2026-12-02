@@ -5,7 +5,7 @@
  * pasted as before.
  */
 import { browser } from 'wxt/browser';
-import { serverItem, tokenItem, type Settings } from './settings';
+import { foundItem, serverItem, tokenItem, type Settings } from './settings';
 
 /** The host's name, as `connect-browsers` registers it. */
 export const HOST_NAME = 'tabkeeper';
@@ -36,18 +36,37 @@ export async function findServer(): Promise<Found> {
 let lastMiss = 0;
 const ASK_AGAIN_MS = 5_000;
 
+/** Saves the settings the host gave. */
+export async function keepFound(settings: Settings): Promise<void> {
+  await Promise.all([
+    serverItem.setValue(settings.server),
+    tokenItem.setValue(settings.token),
+    foundItem.setValue(true),
+  ]);
+}
+
 /**
  * Settings to try instead of `used`, which didn't work: those the host gives, saved, if they
- * differ. Undefined if there are none.
+ * differ. Undefined if there are none. They replace `used` only if `used` has no token, came from
+ * the host, or names the same server: the host names the latest `serve` started, and settings
+ * typed in for another one may be another archive's.
  */
 export async function betterSettings(used: Settings): Promise<Settings | undefined> {
   if (Date.now() - lastMiss < ASK_AGAIN_MS) return undefined;
   const found = await findServer();
-  if ('problem' in found || (found.settings.server === used.server && found.settings.token === used.token)) {
+  const miss = () => {
     lastMiss = Date.now();
     return undefined;
+  };
+  if ('problem' in found) return miss();
+  const { server, token } = found.settings;
+  if (server === used.server && token === used.token) {
+    // They agree: the host may replace them later.
+    await foundItem.setValue(true);
+    return miss();
   }
-  await Promise.all([serverItem.setValue(found.settings.server), tokenItem.setValue(found.settings.token)]);
+  if (used.token && server !== used.server && !(await foundItem.getValue())) return miss();
+  await keepFound(found.settings);
   return found.settings;
 }
 
