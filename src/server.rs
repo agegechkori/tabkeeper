@@ -284,6 +284,10 @@ pub async fn serve(out: &Path, config: Config, options: ServeOptions) -> Result<
 
     println!("Listening on http://127.0.0.1:{port} for the tabkeeper browser extension.");
     println!("Token for the extension's settings: {}", shared.token);
+    // For the extension to find this server by itself (`connect-browsers`).
+    if let Err(err) = crate::native::write_connection(port, &shared.token) {
+        eprintln!("warning: the extension can't find this server by itself: {err:#}");
+    }
     println!(
         "Pages it sends are archived in {} as `tabkeeper import` archives them, with {} at {}.",
         out.display(),
@@ -1330,7 +1334,7 @@ fn load_or_create_token(path: &Path) -> Result<String> {
 
 /// Writes a file only its owner can read.
 #[cfg(unix)]
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -1343,7 +1347,7 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 

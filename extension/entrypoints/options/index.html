@@ -16,7 +16,10 @@
       <label>
         Token
         <input id="token" type="password" required spellcheck="false" autocomplete="off" />
-        <small>The token <code>tabkeeper serve</code> prints. It's also in <code>server-token</code> in your archive folder.</small>
+        <small>
+          The token <code>tabkeeper serve</code> prints. It's also in <code>server-token</code> in your archive folder.
+          After <code>tabkeeper connect-browsers</code> has run once, the extension finds both by itself.
+        </small>
       </label>
       <label class="option">
         <input id="close-pinned" type="checkbox" />
@@ -28,6 +31,7 @@
       <div class="actions">
         <button type="submit">Save</button>
         <button id="test" type="button" class="secondary">Test connection</button>
+        <button id="discover" type="button" class="secondary">Find automatically</button>
       </div>
       <p id="result" class="job" role="status"></p>
     </form>

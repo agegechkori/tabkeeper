@@ -3,8 +3,9 @@ import { browser, type Browser } from 'wxt/browser';
 import { addFilterRule, getFilter, getStatus, removeFilterRule } from '@/utils/api';
 import { domainsOf, isGroupRule, normalizeUrl, type FilterRule, type RuleList } from '@/utils/filter';
 import { fuzzyFind } from '@/utils/fuzzy';
+import { findServer, keepFound } from '@/utils/native';
 import { openGroups } from '@/utils/groups';
-import { closePinnedItem, DEFAULT_SERVER, loadSettings, serverItem, tokenItem, type Settings } from '@/utils/settings';
+import { closePinnedItem, DEFAULT_SERVER, foundItem, loadSettings, serverItem, tokenItem, type Settings } from '@/utils/settings';
 
 const form = document.querySelector<HTMLFormElement>('#form')!;
 const server = document.querySelector<HTMLInputElement>('#server')!;
@@ -28,20 +29,47 @@ async function test(): Promise<void> {
   } catch (err) {
     say(err instanceof Error ? err.message : String(err), false);
   }
+  // The request may have found and kept other settings (`tabkeeper native-host`).
+  await showSaved();
+}
+
+async function showSaved(): Promise<void> {
+  const [s, t] = await Promise.all([serverItem.getValue(), tokenItem.getValue()]);
+  server.value = s;
+  token.value = t;
+}
+
+/** Asks tabkeeper where it is, and keeps the answer. */
+async function discover(): Promise<boolean> {
+  say('Asking tabkeeper…', true);
+  const found = await findServer();
+  if ('problem' in found) {
+    say(`tabkeeper can't say where it is: ${found.problem}.`, false);
+    return false;
+  }
+  await keepFound(found.settings);
+  await showSaved();
+  await test();
+  return true;
 }
 
 form.addEventListener('submit', (event) => {
   event.preventDefault();
   const settings = entered();
-  void Promise.all([serverItem.setValue(settings.server), tokenItem.setValue(settings.token)])
+  void Promise.all([
+    serverItem.setValue(settings.server),
+    tokenItem.setValue(settings.token),
+    foundItem.setValue(false),
+  ])
     .then(test)
     .then(loadRules);
 });
 document.querySelector('#test')!.addEventListener('click', () => void test());
 
-void Promise.all([serverItem.getValue(), tokenItem.getValue()]).then(([s, t]) => {
-  server.value = s;
-  token.value = t;
+document.querySelector('#discover')!.addEventListener('click', () => void discover().then(loadRules));
+// Not set up yet: tabkeeper may say where it is.
+void showSaved().then(async () => {
+  if (!token.value && (await discover())) await loadRules();
 });
 
 // Saved as it changes: it isn't part of the connection.
